@@ -152,7 +152,7 @@ lettura (`e`) e contatore del ciclo di controllo (`#`, deve aumentare di continu
 | Tra gli indirizzi trovati compare `70` (o 71…77) e non `25`/`63` | L'HUB è un multiplexer I2C attivo (tipo PaHUB), non un semplice sdoppiatore: il codice va adattato per selezionare il canale del multiplexer. |
 | La CoreS3 si riavvia quando i servo si muovono | I servo sono alimentati solo dalla Grove: serve l'alimentazione esterna sulla Unit 8Servos. |
 | Un servo 360° non si ferma mai | Regola `stopUs` (vedi taratura). |
-| Direzione sul display invertita | `JOY_INVERT_X` / `JOY_INVERT_Y`. |
+| Riquadro rosso **CONTROLLO BLOCCATO** sul display | Il ciclo di controllo dei servo non avanza da più di 1 s. Annota cosa stavi facendo e guarda il monitor seriale. || Direzione sul display invertita | `JOY_INVERT_X` / `JOY_INVERT_Y`. |
 | Il centro del joystick "deriva" | Tieni premuto sul cerchio del display per ricalibrare (leva libera). |
 
 Il monitor seriale (115200) stampa 4 volte al secondo lo stato completo: valori grezzi del

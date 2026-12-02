@@ -8,6 +8,7 @@
 #include <atomic>
 
 #include "joystick2.h"
+#include "serial_log.h"
 #include "unit_8servos.h"
 
 namespace {
@@ -115,6 +116,7 @@ void scanBus() {
     uint8_t count = 0;
     for (uint8_t a = 0x08; a < 0x78; ++a) {
         if (M5.Ex_I2C.scanID(a, I2C_FREQ_HZ) && count < sizeof(found)) found[count++] = a;
+        if ((a & 7) == 0) vTaskDelay(1);  // cede la CPU anche se il bus e' lento (watchdog)
     }
     const bool changed =
         count != g_state.i2cFoundCount || memcmp(found, g_state.i2cFound, count) != 0;
@@ -123,10 +125,12 @@ void scanBus() {
     if (!changed && g_scanPrinted) return;  // stampa solo quando il risultato cambia
     g_scanPrinted = true;
 
-    Serial.print("[I2C] Port A:");
-    for (uint8_t k = 0; k < g_state.i2cFoundCount; ++k) Serial.printf(" 0x%02X", g_state.i2cFound[k]);
-    if (g_state.i2cFoundCount == 0) Serial.print(" nessun dispositivo");
-    Serial.println();
+    char list[sizeof(g_state.i2cFound) * 5 + 1] = "";
+    int  n = 0;
+    for (uint8_t k = 0; k < g_state.i2cFoundCount; ++k) {
+        n += snprintf(list + n, sizeof(list) - n, " 0x%02X", g_state.i2cFound[k]);
+    }
+    logPrintf("[I2C] Port A:%s\n", g_state.i2cFoundCount ? list : " nessun dispositivo");
 }
 
 // Legge il centro del joystick (la leva NON deve essere toccata).
@@ -145,20 +149,20 @@ void calibrateCenter() {
     // Finche' la calibrazione non riesce il joystick viene IGNORATO (nessun movimento non comandato).
     g_state.calibrated = false;
     if (n < 8) {
-        Serial.println("[JOY] calibrazione fallita (lettura I2C), riprovo");
+        logPrintf("[JOY] calibrazione fallita (lettura I2C), riprovo\n");
         return;
     }
     const uint16_t cx = sx / n, cy = sy / n;
     // Se il valore e' troppo lontano dal centro teorico, la leva era probabilmente spostata.
     if (abs((int)cx - 32768) > 16000 || abs((int)cy - 32768) > 16000) {
-        Serial.printf("[JOY] centro anomalo (%u,%u): lascia la leva, riprovo\n", cx, cy);
+        logPrintf("[JOY] centro anomalo (%u,%u): lascia la leva, riprovo\n", cx, cy);
         return;
     }
     g_state.centerX    = cx;
     g_state.centerY    = cy;
     g_state.calibrated = true;
     g_spanPosX = g_spanNegX = g_spanPosY = g_spanNegY = JOY_INITIAL_SPAN;
-    Serial.printf("[JOY] centro calibrato: X=%u Y=%u\n", cx, cy);
+    logPrintf("[JOY] centro calibrato: X=%u Y=%u\n", cx, cy);
 }
 
 // Attiva i canali uno alla volta: i servo 180° scattano alla loro posizione in
@@ -183,13 +187,13 @@ void tryConnect() {
         g_ledSent       = 0xFFFFFFFF;
         g_btnPrev       = false;
         g_joy.readFirmwareVersion(g_state.joyFw);
-        Serial.printf("[JOY] trovato a 0x%02X, firmware %u\n", JOY2_I2C_ADDR, g_state.joyFw);
+        logPrintf("[JOY] trovato a 0x%02X, firmware %u\n", JOY2_I2C_ADDR, g_state.joyFw);
     }
     if (!g_state.servoOk && g_servos.probe()) {
         g_servos.readFirmwareVersion(g_state.servoFw);
         if (initServos()) {
             g_state.servoOk = true;
-            Serial.printf("[SERVO] trovato a 0x%02X, firmware %u\n", SERVO8_I2C_ADDR, g_state.servoFw);
+            logPrintf("[SERVO] trovato a 0x%02X, firmware %u\n", SERVO8_I2C_ADDR, g_state.servoFw);
         }
     }
     if (g_state.joyOk && !g_state.calibrated) calibrateCenter();
@@ -291,7 +295,7 @@ void controlStep(float dt, uint32_t now) {
             g_state.joyErrors++;
             if (++g_joyFailStreak >= 5) {
                 g_state.joyOk = false;  // tutti i servo si fermano finche' non torna
-                Serial.println("[JOY] perso il collegamento");
+                logPrintf("[JOY] perso il collegamento\n");
             }
         }
     }
@@ -359,7 +363,7 @@ void controlStep(float dt, uint32_t now) {
             g_state.servoErrors++;
             if (++g_servoFailStreak >= 5) {
                 g_state.servoOk = false;  // verra' reinizializzata alla riconnessione
-                Serial.println("[SERVO] perso il collegamento");
+                logPrintf("[SERVO] perso il collegamento\n");
             }
         } else {
             g_servoFailStreak = 0;
@@ -387,27 +391,40 @@ void controlStep(float dt, uint32_t now) {
     // --- debug seriale ---
     if (DEBUG_SERIAL && now - g_lastDebugMs >= 250) {
         g_lastDebugMs = now;
-        Serial.printf("joy=%d srv=%d raw=%5u,%5u xy=%+.2f,%+.2f %-12s btn=%d mode=%d%s%s",
-                      g_state.joyOk, g_state.servoOk, g_state.rawX, g_state.rawY, g_state.x,
-                      g_state.y, Arm::dirName(g_state.dir), g_state.button, g_state.mode + 1,
-                      g_state.paused ? " PAUSA" : "", g_state.homing ? " HOME" : "");
-        for (int i = 0; i < NUM_SERVOS; ++i) Serial.printf(" ch%u=%u", SERVOS[i].channel, g_joint[i].pulse);
-        if (g_state.currentValid) Serial.printf(" I=%.2fA", g_state.currentA);
-        Serial.println();
+        // una sola riga, scritta tutta insieme (o scartata se il PC non sta leggendo)
+        char line[200];
+        int  n = snprintf(line, sizeof(line),
+                          "joy=%d srv=%d raw=%5u,%5u xy=%+.2f,%+.2f %-12s btn=%d mode=%d%s%s",
+                          g_state.joyOk, g_state.servoOk, g_state.rawX, g_state.rawY, g_state.x,
+                          g_state.y, Arm::dirName(g_state.dir), g_state.button, g_state.mode + 1,
+                          g_state.paused ? " PAUSA" : "", g_state.homing ? " HOME" : "");
+        for (int i = 0; i < NUM_SERVOS && n > 0 && n < (int)sizeof(line); ++i) {
+            n += snprintf(line + n, sizeof(line) - n, " ch%u=%u", SERVOS[i].channel, g_joint[i].pulse);
+        }
+        if (g_state.currentValid && n > 0 && n < (int)sizeof(line)) {
+            snprintf(line + n, sizeof(line) - n, " I=%.2fA", g_state.currentA);
+        }
+        // #cicli e tempo dall'avvio: se il controllo non si ferma mai, cicli ~= ms / 20
+        logPrintf("%s #%lu t=%lums\n", line, (unsigned long)g_state.loopCount, (unsigned long)now);
     }
 }
 
 void controlTask(void*) {
-    TickType_t lastWake = xTaskGetTickCount();
-    uint32_t   prevUs   = micros();
+    uint32_t prevUs = micros();
     for (;;) {
-        vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(CONTROL_PERIOD_MS));
-        const uint32_t nowUs = micros();
-        float          dt    = (nowUs - prevUs) * 1e-6f;
-        prevUs               = nowUs;
+        const uint32_t startUs = micros();
+        float          dt      = (startUs - prevUs) * 1e-6f;
+        prevUs                 = startUs;
         if (dt > 0.1f) dt = 0.1f;
         controlStep(dt, millis());
         publish();
+
+        // Attende SEMPRE almeno 1 ms, anche se il passo e' durato piu' del previsto:
+        // cosi' il task di sistema IDLE gira sempre e il watchdog non riavvia la CoreS3.
+        // (Niente "recupero" dei cicli persi: dopo un ritardo si riparte normalmente.)
+        const uint32_t elapsedMs = (micros() - startUs) / 1000;
+        const uint32_t waitMs    = (elapsedMs + 1 >= CONTROL_PERIOD_MS) ? 1 : CONTROL_PERIOD_MS - elapsedMs;
+        vTaskDelay(pdMS_TO_TICKS(waitMs));
     }
 }
 

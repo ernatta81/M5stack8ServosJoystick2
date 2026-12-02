@@ -16,20 +16,19 @@
 #include <M5Unified.h>
 
 #include "arm.h"
+#include "serial_log.h"
 #include "ui.h"
 
 void setup() {
     auto cfg            = M5.config();
     cfg.serial_baudrate = 115200;
     M5.begin(cfg);
-#if ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE
-    // Senza PC collegato le stampe di debug non devono bloccare il controllo dei servo
-    Serial.setTxTimeoutMs(0);
-#endif
+    // NB: non impostare Serial.setTxTimeoutMs(0): con questo core (Arduino-ESP32 2.0.17)
+    // lo 0 diventa un'attesa infinita quando il PC non legge la porta. Tutte le stampe
+    // passano da logPrintf(), che non blocca mai.
     M5.Display.setBrightness(160);
 
-    Serial.println();
-    Serial.println("=== Braccio robotico: CoreS3 SE + 8Servos + Joystick2 ===");
+    logPrintf("\n=== Braccio robotico: CoreS3 SE + 8Servos + Joystick2 ===\n");
 
     Ui::showSplash("Avvio in corso...", "Non toccare il joystick");
     delay(300);

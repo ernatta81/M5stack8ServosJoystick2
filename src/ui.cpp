@@ -5,6 +5,7 @@
 
 #include "arm.h"
 #include "config.h"
+#include "serial_log.h"
 
 namespace {
 
@@ -382,6 +383,22 @@ void drawToast(LovyanGFX& c) {
     c.drawString(g_toast, SCREEN_W / 2, y + 13);
 }
 
+// Il ciclo di controllo non avanza piu': lo dice chiaramente invece di mostrare dati vecchi.
+uint32_t g_lastLoopCount    = 0;
+uint32_t g_lastLoopChangeMs = 0;
+bool     g_stalled          = false;
+
+void drawStalled(LovyanGFX& c) {
+    const int w = 240, h = 46, x = (SCREEN_W - w) / 2, y = 78;
+    c.fillRoundRect(x, y, w, h, 8, C_ERR);
+    c.setTextColor(TFT_WHITE);
+    c.setTextDatum(textdatum_t::middle_center);
+    c.setFont(&fonts::FreeSansBold9pt7b);
+    c.drawString("CONTROLLO BLOCCATO", SCREEN_W / 2, y + 16);
+    c.setFont(&fonts::Font0);
+    c.drawString("i servo non ricevono comandi", SCREEN_W / 2, y + 34);
+}
+
 void render() {
     LovyanGFX& c = g_canvasOk ? (LovyanGFX&)g_canvas : (LovyanGFX&)M5.Display;
     if (!g_canvasOk) M5.Display.startWrite();
@@ -391,6 +408,7 @@ void render() {
     drawServoList(c);
     drawButtons(c);
     drawToast(c);
+    if (g_stalled) drawStalled(c);
     if (g_canvasOk) g_canvas.pushSprite(0, 0);
     else M5.Display.endWrite();
 }
@@ -453,8 +471,9 @@ void begin() {
         g_canvas.setPsram(false);
         g_canvasOk = g_canvas.createSprite(SCREEN_W, SCREEN_H) != nullptr;
     }
-    Serial.printf("[UI] canvas %s\n", g_canvasOk ? "OK" : "non disponibile (disegno diretto)");
+    logPrintf("[UI] canvas %s\n", g_canvasOk ? "OK" : "non disponibile (disegno diretto)");
     M5.Touch.setHoldThresh(800);
+    g_lastLoopChangeMs = millis();
 }
 
 void update() {
@@ -463,6 +482,11 @@ void update() {
     if (now - g_lastFrameMs < 33) return;  // ~30 fps max
     g_lastFrameMs = now;
     Arm::getSnapshot(g_snap);
+    if (g_snap.loopCount != g_lastLoopCount) {
+        g_lastLoopCount    = g_snap.loopCount;
+        g_lastLoopChangeMs = now;
+    }
+    g_stalled = now - g_lastLoopChangeMs > 1000;  // nessun ciclo di controllo da 1 s
     render();
 }
 
