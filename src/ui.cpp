@@ -17,14 +17,18 @@ constexpr int SCREEN_H = 240;
 
 constexpr int HEADER_H = 26;
 
-constexpr int JOY_CX = 82;   // centro del cerchio joystick
-constexpr int JOY_CY = 102;
-constexpr int JOY_R  = 60;
+// due cerchi joystick affiancati nella meta' sinistra
+constexpr int JOY_CX[NUM_JOY] = {40, 121};
+constexpr int JOY_CY          = 68;
+constexpr int JOY_R           = 35;
 
-constexpr int LIST_X   = 166;  // pannello servo
-constexpr int LIST_Y   = 30;
-constexpr int LIST_W   = 150;
-constexpr int ROW_H    = 34;
+constexpr int LIST_X   = 164;  // pannello servo
+constexpr int LIST_Y   = 29;
+constexpr int LIST_W   = 152;
+constexpr int ROW_H    = 29;
+
+// finestra di conferma per il cambio di indirizzo del joystick 2
+constexpr int DLG_X = 14, DLG_Y = 34, DLG_W = 292, DLG_H = 166;
 
 constexpr int BTN_Y = 206;
 constexpr int BTN_H = 30;
@@ -56,6 +60,12 @@ uint32_t g_flashUntil   = 0;
 char     g_toast[48]    = "";
 uint32_t g_toastUntil   = 0;
 
+bool     g_dialogOpen      = false;  // finestra "imposta joystick 2" aperta
+uint32_t g_dialogUntil     = 0;
+bool     g_addrPending     = false;  // in attesa dell'esito del cambio indirizzo
+uint8_t  g_addrSeqAtReq    = 0;
+uint32_t g_addrPendingFrom = 0;
+
 struct Button {
     int x, y, w, h;
 };
@@ -64,6 +74,8 @@ const Button BUTTONS[3] = {
     {110, BTN_Y, 100, BTN_H},  // HOME
     {216, BTN_Y, 100, BTN_H},  // STOP / RIPRENDI
 };
+const Button DLG_CANCEL  = {DLG_X + 12, DLG_Y + DLG_H - 42, 126, 32};
+const Button DLG_CONFIRM = {DLG_X + DLG_W - 138, DLG_Y + DLG_H - 42, 126, 32};
 
 // Colore RGB888 della modalita' attiva e sua versione scurita
 uint32_t modeColor(uint8_t mode) { return MODES[mode % NUM_MODES].ledColor; }
@@ -79,10 +91,10 @@ bool inRect(int px, int py, const Button& b) {
     return px >= b.x && px < b.x + b.w && py >= b.y && py < b.y + b.h;
 }
 
-void toast(const char* msg) {
+void toast(const char* msg, uint32_t ms = 1500) {
     strncpy(g_toast, msg, sizeof(g_toast) - 1);
     g_toast[sizeof(g_toast) - 1] = 0;
-    g_toastUntil                 = millis() + 1500;
+    g_toastUntil                 = millis() + ms;
 }
 
 // fillArc con angoli in gradi "schermo" (0 = ore 3, senso orario), gestisce il passaggio per 0°
@@ -117,6 +129,35 @@ float dirAngle(JoyDir d) {
     }
 }
 
+// nomi brevi delle direzioni (i cerchi sono piccoli)
+const char* dirShort(JoyDir d) {
+    switch (d) {
+        case JoyDir::N:  return "SU";
+        case JoyDir::NE: return "SU-DX";
+        case JoyDir::E:  return "DX";
+        case JoyDir::SE: return "GIU-DX";
+        case JoyDir::S:  return "GIU";
+        case JoyDir::SW: return "GIU-SX";
+        case JoyDir::W:  return "SX";
+        case JoyDir::NW: return "SU-SX";
+        default:         return "CENTRO";
+    }
+}
+
+// Asse che comanda il servo i nella modalita' attiva: "1X", "2Y"... (nullptr = nessuno)
+const char* axisLabel(const ModeConfig& m, int servo, int* joyOut) {
+    static const char* labels[NUM_JOY][2] = {{"1X", "1Y"}, {"2X", "2Y"}};
+    for (int k = 0; k < NUM_JOY; ++k) {
+        for (int a = 0; a < 2; ++a) {
+            if (m.axis[k][a] == servo) {
+                if (joyOut) *joyOut = k;
+                return labels[k][a];
+            }
+        }
+    }
+    return nullptr;
+}
+
 // ----------------------------------------------------------------------------
 //  Disegno
 // ----------------------------------------------------------------------------
@@ -137,14 +178,20 @@ void drawHeader(LovyanGFX& c) {
     c.setTextColor(C_TEXT);
     c.drawString(MODES[s.mode % NUM_MODES].name, 40, 13);
 
-    // stato collegamenti
+    // stato collegamenti (giallo = joystick collegato ma centro non ancora calibrato)
     c.setFont(&fonts::Font0);
     c.setTextDatum(textdatum_t::middle_center);
-    c.fillRoundRect(204, 5, 30, 16, 4, s.joyOk ? C_OK : C_ERR);
     c.setTextColor(TFT_WHITE);
-    c.drawString("JOY", 219, 13);
-    c.fillRoundRect(238, 5, 30, 16, 4, s.servoOk ? C_OK : C_ERR);
-    c.drawString("SRV", 253, 13);
+    for (int k = 0; k < NUM_JOY; ++k) {
+        const JoyStatus& j  = s.joy[k];
+        const int        px = 164 + k * 28;
+        c.fillRoundRect(px, 5, 24, 16, 4, !j.ok ? C_ERR : (j.calibrated ? C_OK : C_WARN));
+        c.setTextColor(j.ok && !j.calibrated ? TFT_BLACK : TFT_WHITE);
+        c.drawString(k == 0 ? "J1" : "J2", px + 12, 13);
+    }
+    c.fillRoundRect(220, 5, 30, 16, 4, s.servoOk ? C_OK : C_ERR);
+    c.setTextColor(TFT_WHITE);
+    c.drawString("SRV", 235, 13);
 
     // corrente assorbita dai servo
     c.setFont(&fonts::Font2);
@@ -160,87 +207,110 @@ void drawHeader(LovyanGFX& c) {
     }
 }
 
-void drawJoystick(LovyanGFX& c) {
+void drawJoystick(LovyanGFX& c, int k) {
     const ArmSnapshot& s   = g_snap;
+    const JoyStatus&   j   = s.joy[k];
+    const int          cx  = JOY_CX[k];
+    const int          cy  = JOY_CY;
     const uint32_t     col = s.paused ? (uint32_t)0xFF3030 : modeColor(s.mode);
 
-    c.fillCircle(JOY_CX, JOY_CY, JOY_R, C_PANEL);
+    c.fillCircle(cx, cy, JOY_R, C_PANEL);
 
     // settore della direzione attiva
-    if (s.joyOk && s.dir != JoyDir::Center) {
-        const float a = 360.f - dirAngle(s.dir);  // da angolo matematico ad angolo schermo
-        fillArcWrap(c, JOY_CX, JOY_CY, JOY_R / 3, JOY_R - 2, a - 22.5f, a + 22.5f, dimColor(col, 0.45f));
+    if (j.ok && j.dir != JoyDir::Center) {
+        const float a = 360.f - dirAngle(j.dir);  // da angolo matematico ad angolo schermo
+        fillArcWrap(c, cx, cy, JOY_R / 3, JOY_R - 2, a - 22.5f, a + 22.5f, dimColor(col, 0.45f));
     }
 
     // separatori degli 8 settori
-    for (int k = 0; k < 8; ++k) {
-        const float a  = (22.5f + k * 45.f) * DEG_TO_RAD;
+    for (int n = 0; n < 8; ++n) {
+        const float a  = (22.5f + n * 45.f) * DEG_TO_RAD;
         const float ca = cosf(a), sa = sinf(a);
-        c.drawLine(JOY_CX + ca * JOY_R / 3, JOY_CY - sa * JOY_R / 3, JOY_CX + ca * (JOY_R - 2),
-                   JOY_CY - sa * (JOY_R - 2), C_GRID);
+        c.drawLine(cx + ca * JOY_R / 3, cy - sa * JOY_R / 3, cx + ca * (JOY_R - 2), cy - sa * (JOY_R - 2), C_GRID);
     }
-    c.drawCircle(JOY_CX, JOY_CY, JOY_R / 3, C_GRID);
-    c.drawCircle(JOY_CX, JOY_CY, JOY_R, C_RING);
-    c.drawCircle(JOY_CX, JOY_CY, JOY_R - 1, C_RING);
+    c.drawCircle(cx, cy, JOY_R / 3, C_GRID);
+    c.drawCircle(cx, cy, JOY_R, C_RING);
+    c.drawCircle(cx, cy, JOY_R - 1, C_RING);
 
-    // etichette assi
+    // etichetta J1 / J2 in alto a sinistra del cerchio
+    c.fillRoundRect(cx - JOY_R - 2, 29, 18, 13, 3, j.ok ? col : (uint32_t)0xDC3232);  // RGB888 (C_ERR e' RGB565)
     c.setFont(&fonts::Font0);
-    c.setTextColor(C_DIM);
     c.setTextDatum(textdatum_t::middle_center);
-    c.drawString("SU", JOY_CX, JOY_CY - JOY_R + 9);
-    c.drawString("GIU", JOY_CX, JOY_CY + JOY_R - 8);
-    c.drawString("SX", JOY_CX - JOY_R + 10, JOY_CY);
-    c.drawString("DX", JOY_CX + JOY_R - 10, JOY_CY);
+    c.setTextColor(TFT_BLACK);
+    c.drawString(k == 0 ? "J1" : "J2", cx - JOY_R + 7, 36);
 
-    if (!s.joyOk) {
+    char buf[32];
+    if (!j.ok) {
         c.setFont(&fonts::Font2);
         c.setTextColor(C_ERR);
-        c.drawString("JOYSTICK", JOY_CX, JOY_CY - 10);
-        c.drawString("NON TROVATO", JOY_CX, JOY_CY + 8);
+        c.drawString("NON", cx, cy - 9);
+        c.drawString("TROVATO", cx, cy + 7);
         c.setFont(&fonts::Font0);
-        c.drawString("I2C 0x63", JOY_CX, JOY_CY + 24);
+        snprintf(buf, sizeof(buf), "0x%02X", JOY_ADDR[k]);
+        c.drawString(buf, cx, cy + 22);
     } else {
         // leva
-        const float kr = JOY_R - 13;
-        const int   px = JOY_CX + (int)lroundf(s.x * kr);
-        const int   py = JOY_CY - (int)lroundf(s.y * kr);
-        c.drawWideLine(JOY_CX, JOY_CY, px, py, 2.5f, dimColor(col, 0.8f));
-        c.fillCircle(JOY_CX, JOY_CY, 4, C_DIM);
-        c.fillCircle(px, py, 11, s.button ? (uint32_t)0xFFFFFF : col);
-        c.drawCircle(px, py, 11, TFT_WHITE);
+        const float kr = JOY_R - 9;
+        const int   px = cx + (int)lroundf(j.x * kr);
+        const int   py = cy - (int)lroundf(j.y * kr);
+        c.drawWideLine(cx, cy, px, py, 2.f, dimColor(col, 0.8f));
+        c.fillCircle(cx, cy, 3, C_DIM);
+        c.fillCircle(px, py, 7, j.button ? (uint32_t)0xFFFFFF : col);
+        c.drawCircle(px, py, 7, TFT_WHITE);
     }
 
-    // testo direzione
-    c.setFont(&fonts::FreeSansBold9pt7b);
+    // testo direzione / stato
+    const int ty = JOY_CY + JOY_R + 11;
     c.setTextDatum(textdatum_t::middle_center);
-    const int ty = JOY_CY + JOY_R + 14;
+    c.setFont(&fonts::Font2);
+    if (!j.ok) {
+        c.setTextColor(C_DIM);
+        c.drawString("---", cx, ty);
+        c.setFont(&fonts::Font0);
+        if (k == 1) {  // suggerimento per impostare l'indirizzo del joystick 2
+            c.setTextColor(C_WARN);
+            c.drawString("nuovo? tieni", cx, ty + 14);
+            c.drawString("premuto il", cx, ty + 25);
+            c.drawString("cerchio J2", cx, ty + 36);
+        }
+        return;
+    }
     if (s.paused) {
         c.setTextColor(C_ERR);
-        c.drawString("PAUSA", JOY_CX, ty);
-    } else if (!s.joyOk) {
-        c.setTextColor(C_DIM);
-        c.drawString("---", JOY_CX, ty);
-    } else if (!s.calibrated) {
+        c.drawString("PAUSA", cx, ty);
+    } else if (!j.calibrated) {
+        c.setFont(&fonts::Font0);
         c.setTextColor(C_WARN);
-        c.drawString("LASCIA LA LEVA", JOY_CX, ty);  // attende un centro valido
+        c.drawString("LASCIA LA", cx, ty - 5);
+        c.drawString("LEVA", cx, ty + 5);
     } else {
-        c.setTextColor(s.dir == JoyDir::Center ? C_DIM : col);
-        c.drawString(Arm::dirName(s.dir), JOY_CX, ty);
+        c.setTextColor(j.dir == JoyDir::Center ? C_DIM : col);
+        c.drawString(dirShort(j.dir), cx, ty);
     }
 
-    // valori numerici
-    char buf[40];
+    // valori numerici + diagnostica (valori grezzi ADC, errori I2C)
     c.setFont(&fonts::Font0);
     c.setTextColor(C_DIM);
-    if (s.joyOk) {
-        snprintf(buf, sizeof(buf), "X %+4d%%   Y %+4d%%", (int)lroundf(s.x * 100), (int)lroundf(s.y * 100));
-        c.drawString(buf, JOY_CX, ty + 13);
-    }
-    // diagnostica: valori grezzi ADC, errori I2C joystick, contatore cicli di controllo
-    snprintf(buf, sizeof(buf), "%u,%u e%lu #%lu", s.rawX, s.rawY, (unsigned long)s.joyErrors,
-             (unsigned long)(s.loopCount % 100000));
+    snprintf(buf, sizeof(buf), "X%+4d Y%+4d", (int)lroundf(j.x * 100), (int)lroundf(j.y * 100));
+    c.drawString(buf, cx, ty + 15);
     c.setTextColor(C_GRID);
-    c.drawString(buf, JOY_CX, ty + 24);
+    snprintf(buf, sizeof(buf), "%u,%u", j.rawX, j.rawY);
+    c.drawString(buf, cx, ty + 26);
+    snprintf(buf, sizeof(buf), "e%lu", (unsigned long)j.errors);
+    c.drawString(buf, cx, ty + 37);
+}
+
+// legenda dei comandi e contatore dei cicli di controllo (deve aumentare)
+void drawJoyFooter(LovyanGFX& c) {
+    char buf[16];
+    c.setFont(&fonts::Font0);
+    c.setTextDatum(textdatum_t::middle_center);
+    c.setTextColor(C_DIM);
+    c.drawString("pulsante: click=MODO", 80, 172);
+    c.drawString("tenuto=HOME", 80, 183);
+    snprintf(buf, sizeof(buf), "#%lu", (unsigned long)(g_snap.loopCount % 100000));
+    c.setTextColor(C_GRID);
+    c.drawString(buf, 80, 196);
 }
 
 void drawDegree(LovyanGFX& c, int x, int y, uint16_t color) { c.drawCircle(x, y, 2, color); }
@@ -248,41 +318,40 @@ void drawDegree(LovyanGFX& c, int x, int y, uint16_t color) { c.drawCircle(x, y,
 void drawServoList(LovyanGFX& c) {
     const ArmSnapshot& s    = g_snap;
     const ModeConfig&  mode = MODES[s.mode % NUM_MODES];
-    const uint32_t     col  = modeColor(s.mode);
+    const uint32_t     col  = s.paused ? (uint32_t)0x606060 : modeColor(s.mode);
 
-    for (int i = 0; i < NUM_SERVOS && i < 5; ++i) {
+    for (int i = 0; i < NUM_SERVOS && i < 6; ++i) {
         const ServoConfig& cfg = SERVOS[i];
         const int          y0  = LIST_Y + i * ROW_H;
-        const bool         onX = mode.xServo == i;
-        const bool         onY = mode.yServo == i;
-        const bool         active = (onX || onY) && !s.paused;
+        int                joy = -1;
+        const char*        ax  = axisLabel(mode, i, &joy);
+        // attivo = comandato da un joystick collegato e calibrato, braccio non in pausa
+        const bool active = ax && !s.paused && s.joy[joy].ok && s.joy[joy].calibrated;
 
         if (active) c.fillRoundRect(LIST_X, y0, LIST_W, ROW_H - 2, 5, dimColor(col, 0.22f));
         else c.fillRoundRect(LIST_X, y0, LIST_W, ROW_H - 2, 5, C_PANEL);
 
-        // badge asse X / Y
-        if (onX || onY) {
-            c.fillRoundRect(LIST_X + 4, y0 + 3, 16, 15, 3, s.paused ? (uint32_t)0x606060 : col);
-            c.setFont(&fonts::Font2);
-            c.setTextDatum(textdatum_t::middle_center);
+        // badge asse (1X, 1Y, 2X, 2Y) + canale sotto
+        c.setFont(&fonts::Font0);
+        c.setTextDatum(textdatum_t::middle_center);
+        if (ax) {
+            c.fillRoundRect(LIST_X + 3, y0 + 2, 20, 12, 3, active ? col : (uint32_t)0x606060);
             c.setTextColor(TFT_BLACK);
-            c.drawString(onX ? "X" : "Y", LIST_X + 12, y0 + 11);
+            c.drawString(ax, LIST_X + 13, y0 + 8);
         }
+        char ch[8];
+        snprintf(ch, sizeof(ch), "CH%u", cfg.channel);
+        c.setTextColor(C_DIM);
+        c.drawString(ch, LIST_X + 13, y0 + 21);
 
-        // nome + canale
+        // nome
         c.setFont(&fonts::Font2);
         c.setTextDatum(textdatum_t::top_left);
         c.setTextColor(C_TEXT);
-        c.drawString(cfg.name, LIST_X + 24, y0 + 3);
-        const int nameW = c.textWidth(cfg.name);
-        c.setFont(&fonts::Font0);
-        c.setTextColor(C_DIM);
-        char ch[8];
-        snprintf(ch, sizeof(ch), "CH%u", cfg.channel);
-        c.drawString(ch, LIST_X + 28 + nameW, y0 + 7);
+        c.drawString(cfg.name, LIST_X + 27, y0 + 1);
 
         // valore + barra
-        const int bx = LIST_X + 24, by = y0 + 22, bw = LIST_W - 30, bh = 6;
+        const int bx = LIST_X + 27, by = y0 + 19, bw = LIST_W - 33, bh = 5;
         c.fillRect(bx, by, bw, bh, C_BAR_BG);
         const uint32_t barCol = active ? col : (uint32_t)0x8890A8;
         char           val[12];
@@ -301,8 +370,8 @@ void drawServoList(LovyanGFX& c) {
 
             snprintf(val, sizeof(val), "%d", (int)lroundf(deg));
             c.setTextColor(C_TEXT);
-            c.drawString(val, LIST_X + LIST_W - 9, y0 + 3);
-            drawDegree(c, LIST_X + LIST_W - 5, y0 + 6, C_TEXT);
+            c.drawString(val, LIST_X + LIST_W - 9, y0 + 1);
+            drawDegree(c, LIST_X + LIST_W - 5, y0 + 4, C_TEXT);
         } else {
             const float sp  = s.servo[i].value;
             const int   mid = bx + bw / 2;
@@ -313,11 +382,11 @@ void drawServoList(LovyanGFX& c) {
 
             if (fabsf(sp) < 0.005f) {
                 c.setTextColor(C_DIM);
-                c.drawString("STOP", LIST_X + LIST_W - 4, y0 + 3);
+                c.drawString("STOP", LIST_X + LIST_W - 4, y0 + 1);
             } else {
                 snprintf(val, sizeof(val), "%+d%%", (int)lroundf(sp * 100));
                 c.setTextColor(C_TEXT);
-                c.drawString(val, LIST_X + LIST_W - 4, y0 + 3);
+                c.drawString(val, LIST_X + LIST_W - 4, y0 + 1);
             }
         }
     }
@@ -399,14 +468,49 @@ void drawStalled(LovyanGFX& c) {
     c.drawString("i servo non ricevono comandi", SCREEN_W / 2, y + 34);
 }
 
+void drawDialog(LovyanGFX& c) {
+    c.fillRoundRect(DLG_X, DLG_Y, DLG_W, DLG_H, 10, C_HEADER);
+    c.drawRoundRect(DLG_X, DLG_Y, DLG_W, DLG_H, 10, C_WARN);
+    c.setTextDatum(textdatum_t::top_center);
+    c.setFont(&fonts::FreeSansBold9pt7b);
+    c.setTextColor(C_WARN);
+    c.drawString("IMPOSTA JOYSTICK 2", SCREEN_W / 2, DLG_Y + 8);
+
+    char buf[48];
+    c.setFont(&fonts::Font2);
+    c.setTextDatum(textdatum_t::top_left);
+    c.setTextColor(C_TEXT);
+    const int x = DLG_X + 12;
+    snprintf(buf, sizeof(buf), "1. Scollega il joystick 1 (0x%02X)", JOY1_I2C_ADDR);
+    c.drawString(buf, x, DLG_Y + 32);
+    c.drawString("2. Collega SOLO il joystick nuovo", x, DLG_Y + 50);
+    snprintf(buf, sizeof(buf), "3. CONFERMA: 0x%02X diventa 0x%02X", JOY1_I2C_ADDR, JOY2_I2C_ADDR);
+    c.drawString(buf, x, DLG_Y + 68);
+    c.setTextColor(C_DIM);
+    c.drawString("L'indirizzo resta salvato nel joystick.", x, DLG_Y + 90);
+
+    const Button* btns[2]   = {&DLG_CANCEL, &DLG_CONFIRM};
+    const char*   labels[2] = {"ANNULLA", "CONFERMA"};
+    for (int i = 0; i < 2; ++i) {
+        const Button& b = *btns[i];
+        c.fillRoundRect(b.x, b.y, b.w, b.h, 8, i ? C_RESUME : C_BTN);
+        c.setFont(&fonts::FreeSansBold9pt7b);
+        c.setTextDatum(textdatum_t::middle_center);
+        c.setTextColor(C_TEXT);
+        c.drawString(labels[i], b.x + b.w / 2, b.y + b.h / 2 + 1);
+    }
+}
+
 void render() {
     LovyanGFX& c = g_canvasOk ? (LovyanGFX&)g_canvas : (LovyanGFX&)M5.Display;
     if (!g_canvasOk) M5.Display.startWrite();
     c.fillScreen(C_BG);
     drawHeader(c);
-    drawJoystick(c);
+    for (int k = 0; k < NUM_JOY; ++k) drawJoystick(c, k);
+    drawJoyFooter(c);
     drawServoList(c);
     drawButtons(c);
+    if (g_dialogOpen) drawDialog(c);
     drawToast(c);
     if (g_stalled) drawStalled(c);
     if (g_canvasOk) g_canvas.pushSprite(0, 0);
@@ -418,6 +522,25 @@ void render() {
 // ----------------------------------------------------------------------------
 void handleTouch() {
     const auto t = M5.Touch.getDetail();
+
+    // finestra di conferma aperta: risponde solo ai suoi due tasti
+    if (g_dialogOpen) {
+        if (millis() > g_dialogUntil) g_dialogOpen = false;
+        if (t.wasPressed()) {
+            if (inRect(t.x, t.y, DLG_CANCEL)) {
+                g_dialogOpen = false;
+            } else if (inRect(t.x, t.y, DLG_CONFIRM)) {
+                g_dialogOpen      = false;
+                g_addrPending     = true;
+                g_addrSeqAtReq    = g_snap.addrSeq;
+                g_addrPendingFrom = millis();
+                Arm::requestSetJoy2Address();
+                toast("Cambio indirizzo...", 3000);
+            }
+        }
+        return;
+    }
+
     if (t.wasPressed()) {
         for (int i = 0; i < 3; ++i) {
             if (!inRect(t.x, t.y, BUTTONS[i])) continue;
@@ -428,17 +551,41 @@ void handleTouch() {
             if (i == 2) Arm::requestTogglePause();
         }
     }
-    // pressione lunga sul cerchio del joystick = ricalibra il centro
+    // pressione lunga su un cerchio: ricalibra il centro di quel joystick;
+    // sul cerchio J2 non collegato apre la procedura per impostarne l'indirizzo
     if (t.wasHold()) {
-        const int dx = t.x - JOY_CX, dy = t.y - JOY_CY;
-        if (dx * dx + dy * dy <= JOY_R * JOY_R) {
-            if (g_snap.joyOk) {
-                Arm::requestRecalibrate();
-                toast("Ricalibro il centro...");
+        for (int k = 0; k < NUM_JOY; ++k) {
+            const int dx = t.x - JOY_CX[k], dy = t.y - JOY_CY;
+            if (dx * dx + dy * dy > JOY_R * JOY_R) continue;
+            if (g_snap.joy[k].ok) {
+                Arm::requestRecalibrate(k);
+                toast(k == 0 ? "Ricalibro il centro J1..." : "Ricalibro il centro J2...");
+            } else if (k == 1) {
+                g_dialogOpen  = true;
+                g_dialogUntil = millis() + 30000;
             } else {
-                toast("Joystick non collegato");
+                toast("Joystick 1 non collegato");
             }
         }
+    }
+}
+
+// Mostra l'esito del cambio di indirizzo quando il task di controllo lo pubblica.
+void checkAddrResult() {
+    if (!g_addrPending) return;
+    if (g_snap.addrSeq == g_addrSeqAtReq) {
+        if (millis() - g_addrPendingFrom > 5000) {
+            g_addrPending = false;
+            toast("Nessuna risposta dal controllo", 3000);
+        }
+        return;
+    }
+    g_addrPending = false;
+    switch (g_snap.addrResult) {
+        case AddrResult::Ok:          toast("Fatto! Ora ricollega il joystick 1", 4000); break;
+        case AddrResult::NoJoystick:  toast("Nessun joystick a 0x63", 3000); break;
+        case AddrResult::AlreadySet:  toast("Joystick 2 (0x64) gia' presente", 3000); break;
+        default:                      toast("Cambio indirizzo non riuscito", 3000); break;
     }
 }
 
@@ -487,6 +634,7 @@ void update() {
         g_lastLoopChangeMs = now;
     }
     g_stalled = now - g_lastLoopChangeMs > 1000;  // nessun ciclo di controllo da 1 s
+    checkAddrResult();
     render();
 }
 

@@ -7,6 +7,7 @@ constexpr uint8_t REG_ADC_16BIT = 0x00;
 constexpr uint8_t REG_BUTTON    = 0x20;
 constexpr uint8_t REG_RGB       = 0x30;
 constexpr uint8_t REG_FW_VER    = 0xFE;
+constexpr uint8_t REG_I2C_ADDR  = 0xFF;
 }  // namespace
 
 void Joystick2::begin(m5::I2C_Class* bus, uint8_t addr, uint32_t freq) {
@@ -84,4 +85,10 @@ bool Joystick2::setLed(uint32_t rgb) const {
 
 bool Joystick2::readFirmwareVersion(uint8_t& version) const {
     return readReg(REG_FW_VER, &version, 1);
+}
+
+bool Joystick2::writeI2cAddress(uint8_t newAddr) const {
+    if (newAddr < 0x08 || newAddr > 0x77) return false;
+    // il firmware accetta il comando solo se arrivano esattamente 2 byte: 0xFF, indirizzo
+    return writeReg(REG_I2C_ADDR, &newAddr, 1);
 }

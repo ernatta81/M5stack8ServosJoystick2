@@ -20,7 +20,8 @@ enum : uint32_t {
     CMD_NEXT_MODE = 1u << 0,
     CMD_HOME      = 1u << 1,
     CMD_PAUSE     = 1u << 2,
-    CMD_RECAL     = 1u << 3,
+    CMD_SET_ADDR  = 1u << 3,
+    CMD_RECAL0    = 1u << 4,  // + indice del joystick
 };
 
 std::atomic<uint32_t> g_cmds{0};
@@ -28,8 +29,22 @@ SemaphoreHandle_t     g_mutex = nullptr;
 ArmSnapshot           g_shared;  // copia pubblicata per la UI (protetta da g_mutex)
 ArmSnapshot           g_state;   // stato di lavoro del task di controllo
 
-Joystick2   g_joy;
 Unit8Servos g_servos;
+
+// Stato di lavoro di ogni joystick (posseduto dal task di controllo)
+struct JoyRuntime {
+    Joystick2 dev;
+    // escursione della leva per lato (auto-adattiva)
+    float    spanPosX = JOY_INITIAL_SPAN, spanNegX = JOY_INITIAL_SPAN;
+    float    spanPosY = JOY_INITIAL_SPAN, spanNegY = JOY_INITIAL_SPAN;
+    float    sx = 0, sy = 0;  // assi "sagomati" (zona morta + expo) usati per muovere i servo
+    bool     btnPrev    = false;
+    uint32_t btnDownMs  = 0;
+    bool     longFired  = false;
+    uint8_t  failStreak = 0;
+    uint32_t ledSent    = 0xFFFFFFFF;
+};
+JoyRuntime g_jr[NUM_JOY];
 
 struct JointRuntime {
     float    pos       = 90;  // gradi (servo 180°)
@@ -39,15 +54,6 @@ struct JointRuntime {
 };
 JointRuntime g_joint[NUM_SERVOS];
 
-// escursione del joystick per lato (auto-adattiva)
-float g_spanPosX = JOY_INITIAL_SPAN, g_spanNegX = JOY_INITIAL_SPAN;
-float g_spanPosY = JOY_INITIAL_SPAN, g_spanNegY = JOY_INITIAL_SPAN;
-
-bool     g_btnPrev   = false;
-uint32_t g_btnDownMs = 0;
-bool     g_longFired = false;
-
-uint8_t  g_joyFailStreak   = 0;
 uint8_t  g_servoFailStreak = 0;
 uint32_t g_lastRetryMs     = 0;
 uint32_t g_lastRefreshMs   = 0;
@@ -55,7 +61,6 @@ uint32_t g_lastCurrentMs   = 0;
 uint32_t g_lastDebugMs     = 0;
 uint32_t g_lastScanMs      = 0;
 bool     g_scanPrinted     = false;
-uint32_t g_ledSent         = 0xFFFFFFFF;
 
 // ----------------------------------------------------------------------------
 //  Utilita'
@@ -133,13 +138,15 @@ void scanBus() {
     logPrintf("[I2C] Port A:%s\n", g_state.i2cFoundCount ? list : " nessun dispositivo");
 }
 
-// Legge il centro del joystick (la leva NON deve essere toccata).
-void calibrateCenter() {
-    uint32_t sx = 0, sy = 0;
-    int      n  = 0;
-    for (int k = 0; k < 16; ++k) {
+// Legge il centro del joystick k (la leva NON deve essere toccata).
+void calibrateCenter(int k) {
+    JoyStatus&  st = g_state.joy[k];
+    JoyRuntime& jr = g_jr[k];
+    uint32_t    sx = 0, sy = 0;
+    int         n  = 0;
+    for (int i = 0; i < 16; ++i) {
         uint16_t x, y;
-        if (g_joy.readRaw(x, y)) {
+        if (jr.dev.readRaw(x, y)) {
             sx += x;
             sy += y;
             ++n;
@@ -147,22 +154,33 @@ void calibrateCenter() {
         delay(10);
     }
     // Finche' la calibrazione non riesce il joystick viene IGNORATO (nessun movimento non comandato).
-    g_state.calibrated = false;
+    st.calibrated = false;
     if (n < 8) {
-        logPrintf("[JOY] calibrazione fallita (lettura I2C), riprovo\n");
+        logPrintf("[JOY%d] calibrazione fallita (lettura I2C), riprovo\n", k + 1);
         return;
     }
     const uint16_t cx = sx / n, cy = sy / n;
     // Se il valore e' troppo lontano dal centro teorico, la leva era probabilmente spostata.
     if (abs((int)cx - 32768) > 16000 || abs((int)cy - 32768) > 16000) {
-        logPrintf("[JOY] centro anomalo (%u,%u): lascia la leva, riprovo\n", cx, cy);
+        logPrintf("[JOY%d] centro anomalo (%u,%u): lascia la leva, riprovo\n", k + 1, cx, cy);
         return;
     }
-    g_state.centerX    = cx;
-    g_state.centerY    = cy;
-    g_state.calibrated = true;
-    g_spanPosX = g_spanNegX = g_spanPosY = g_spanNegY = JOY_INITIAL_SPAN;
-    logPrintf("[JOY] centro calibrato: X=%u Y=%u\n", cx, cy);
+    st.centerX    = cx;
+    st.centerY    = cy;
+    st.calibrated = true;
+    jr.spanPosX = jr.spanNegX = jr.spanPosY = jr.spanNegY = JOY_INITIAL_SPAN;
+    logPrintf("[JOY%d] centro calibrato: X=%u Y=%u\n", k + 1, cx, cy);
+}
+
+// Segna il joystick k come scollegato: i suoi assi tornano a zero.
+void joyLost(int k) {
+    JoyStatus& st = g_state.joy[k];
+    st.ok         = false;
+    st.calibrated = false;
+    st.button     = false;
+    st.x = st.y = st.magnitude = 0;
+    st.dir                     = JoyDir::Center;
+    g_jr[k].sx = g_jr[k].sy = 0;
 }
 
 // Attiva i canali uno alla volta: i servo 180° scattano alla loro posizione in
@@ -180,14 +198,27 @@ bool initServos() {
     return true;
 }
 
+bool anyMissing() {
+    if (!g_state.servoOk) return true;
+    for (int k = 0; k < NUM_JOY; ++k) {
+        if (!g_state.joy[k].ok) return true;
+    }
+    return false;
+}
+
 void tryConnect() {
-    if (!g_state.joyOk && g_joy.probe()) {
-        g_state.joyOk  = true;
-        g_joyFailStreak = 0;
-        g_ledSent       = 0xFFFFFFFF;
-        g_btnPrev       = false;
-        g_joy.readFirmwareVersion(g_state.joyFw);
-        logPrintf("[JOY] trovato a 0x%02X, firmware %u\n", JOY2_I2C_ADDR, g_state.joyFw);
+    for (int k = 0; k < NUM_JOY; ++k) {
+        JoyStatus&  st = g_state.joy[k];
+        JoyRuntime& jr = g_jr[k];
+        if (st.ok || !jr.dev.probe()) continue;
+        st.ok         = true;
+        st.calibrated = false;
+        jr.failStreak = 0;
+        jr.ledSent    = 0xFFFFFFFF;
+        jr.btnPrev    = false;
+        jr.longFired  = false;
+        jr.dev.readFirmwareVersion(st.fw);
+        logPrintf("[JOY%d] trovato a 0x%02X, firmware %u\n", k + 1, JOY_ADDR[k], st.fw);
     }
     if (!g_state.servoOk && g_servos.probe()) {
         g_servos.readFirmwareVersion(g_state.servoFw);
@@ -196,14 +227,120 @@ void tryConnect() {
             logPrintf("[SERVO] trovato a 0x%02X, firmware %u\n", SERVO8_I2C_ADDR, g_state.servoFw);
         }
     }
-    if (g_state.joyOk && !g_state.calibrated) calibrateCenter();
+    for (int k = 0; k < NUM_JOY; ++k) {
+        if (g_state.joy[k].ok && !g_state.joy[k].calibrated) calibrateCenter(k);
+    }
 
     // scansione diagnostica del bus: solo se manca qualcosa, al massimo ogni 5 s
     const uint32_t now = millis();
-    if ((!g_state.joyOk || !g_state.servoOk) && (g_lastScanMs == 0 || now - g_lastScanMs >= 5000)) {
+    if (anyMissing() && (g_lastScanMs == 0 || now - g_lastScanMs >= 5000)) {
         g_lastScanMs = now ? now : 1;
         scanBus();
     }
+}
+
+// Cambia l'indirizzo del joystick collegato da JOY1 (0x63, fabbrica) a JOY2 (0x64).
+// Il comando cambia TUTTI i joystick a 0x63: va collegato solo quello da cambiare.
+void setJoy2Address() {
+    AddrResult r;
+    if (M5.Ex_I2C.scanID(JOY2_I2C_ADDR, I2C_FREQ_HZ)) {
+        r = AddrResult::AlreadySet;
+    } else if (!M5.Ex_I2C.scanID(JOY1_I2C_ADDR, I2C_FREQ_HZ)) {
+        r = AddrResult::NoJoystick;
+    } else {
+        // Il firmware del joystick salva l'indirizzo nella sua flash e riavvia l'I2C:
+        // l'esito della scrittura puo' non essere affidabile, conta solo se poi risponde.
+        g_jr[0].dev.writeI2cAddress(JOY2_I2C_ADDR);
+        r = AddrResult::WriteFailed;
+        for (int t = 0; t < 20; ++t) {
+            vTaskDelay(pdMS_TO_TICKS(25));
+            if (M5.Ex_I2C.scanID(JOY2_I2C_ADDR, I2C_FREQ_HZ)) {
+                r = AddrResult::Ok;
+                break;
+            }
+        }
+    }
+    if (r == AddrResult::Ok) {
+        joyLost(0);       // il joystick che era a 0x63 ora e' il joystick 2
+        g_lastRetryMs = 0;  // lo ricollega subito
+        g_lastScanMs  = 0;
+    }
+    g_state.addrResult = r;
+    g_state.addrSeq++;
+    logPrintf("[JOY] cambio indirizzo 0x%02X -> 0x%02X: esito %d\n", JOY1_I2C_ADDR, JOY2_I2C_ADDR, (int)r);
+}
+
+// Legge il joystick k: posizione, assi sagomati e pulsante.
+// click del pulsante = modalita' successiva, pressione lunga = HOME
+void readJoystick(int k, uint32_t now, uint32_t& cmds) {
+    JoyStatus&  st = g_state.joy[k];
+    JoyRuntime& jr = g_jr[k];
+    jr.sx = jr.sy = 0;
+    st.x = st.y = st.magnitude = 0;
+    st.dir    = JoyDir::Center;
+    st.button = false;
+    if (!st.ok) return;
+
+    uint16_t rx, ry;
+    if (!jr.dev.readRaw(rx, ry)) {
+        st.errors++;
+        if (++jr.failStreak >= 5) {
+            joyLost(k);  // i suoi servo si fermano finche' non torna
+            logPrintf("[JOY%d] perso il collegamento\n", k + 1);
+        }
+        return;
+    }
+    jr.failStreak = 0;
+    st.rawX       = rx;
+    st.rawY       = ry;
+
+    int32_t dx = (int32_t)rx - st.centerX;
+    int32_t dy = (int32_t)st.centerY - ry;  // ADC piu' basso = leva in SU
+    if (JOY_SWAP_XY[k]) {
+        const int32_t t = dx;
+        dx              = dy;
+        dy              = t;
+    }
+    if (JOY_INVERT_X[k]) dx = -dx;
+    if (JOY_INVERT_Y[k]) dy = -dy;
+
+    float x = normAxis(dx, jr.spanPosX, jr.spanNegX);
+    float y = normAxis(dy, jr.spanPosY, jr.spanNegY);
+    float m = sqrtf(x * x + y * y);
+    if (m > 1.f) {
+        x /= m;
+        y /= m;
+        m = 1.f;
+    }
+    st.x         = x;
+    st.y         = y;
+    st.magnitude = m;
+    st.angleDeg  = atan2f(y, x) * 180.f / PI;
+    if (st.angleDeg < 0) st.angleDeg += 360.f;
+    st.dir = (m < JOY_DEADZONE) ? JoyDir::Center : dirFromAngle(st.angleDeg);
+    if (st.calibrated) {  // senza centro valido la leva non comanda nulla
+        jr.sx = shapeAxis(x);
+        jr.sy = shapeAxis(y);
+    }
+
+    // pulsante (letto a parte: un errore sul pulsante non scarta gli assi)
+    bool btn;
+    if (!jr.dev.readButton(btn)) {
+        st.button = jr.btnPrev;  // stato precedente, nessun evento
+        st.errors++;
+        return;
+    }
+    st.button = btn;
+    if (btn && !jr.btnPrev) {
+        jr.btnDownMs = now;
+        jr.longFired = false;
+    }
+    if (btn && !jr.longFired && now - jr.btnDownMs >= JOY_LONGPRESS_MS) {
+        jr.longFired = true;
+        cmds |= CMD_HOME;
+    }
+    if (!btn && jr.btnPrev && !jr.longFired) cmds |= CMD_NEXT_MODE;
+    jr.btnPrev = btn;
 }
 
 void publish() {
@@ -222,83 +359,20 @@ void controlStep(float dt, uint32_t now) {
 
     // --- riconnessione automatica ---
     // (anche per ritentare la calibrazione del centro se non e' ancora riuscita)
-    const bool needRetry = !g_state.joyOk || !g_state.servoOk || !g_state.calibrated;
-    if (needRetry && now - g_lastRetryMs >= 1000) {
-        g_lastRetryMs = now;
+    bool needRetry = !g_state.servoOk;
+    for (int k = 0; k < NUM_JOY; ++k) needRetry |= !g_state.joy[k].ok || !g_state.joy[k].calibrated;
+    if (needRetry && (g_lastRetryMs == 0 || now - g_lastRetryMs >= 1000)) {
+        g_lastRetryMs = now ? now : 1;
         tryConnect();
     }
 
-    if ((cmds & CMD_RECAL) && g_state.joyOk) calibrateCenter();
+    if (cmds & CMD_SET_ADDR) setJoy2Address();
+    for (int k = 0; k < NUM_JOY; ++k) {
+        if ((cmds & (CMD_RECAL0 << k)) && g_state.joy[k].ok) calibrateCenter(k);
+    }
 
     // --- lettura joystick ---
-    float sx = 0, sy = 0;  // valori "sagomati" usati per muovere i servo
-    g_state.x = g_state.y = g_state.magnitude = 0;
-    g_state.dir    = JoyDir::Center;
-    g_state.button = false;
-
-    if (g_state.joyOk) {
-        uint16_t rx, ry;
-        if (g_joy.readRaw(rx, ry)) {
-            g_joyFailStreak = 0;
-            g_state.rawX    = rx;
-            g_state.rawY    = ry;
-
-            int32_t dx = (int32_t)rx - g_state.centerX;
-            int32_t dy = (int32_t)g_state.centerY - ry;  // ADC piu' basso = leva in SU
-            if (JOY_SWAP_XY) {
-                const int32_t t = dx;
-                dx              = dy;
-                dy              = t;
-            }
-            if (JOY_INVERT_X) dx = -dx;
-            if (JOY_INVERT_Y) dy = -dy;
-
-            float x = normAxis(dx, g_spanPosX, g_spanNegX);
-            float y = normAxis(dy, g_spanPosY, g_spanNegY);
-            float m = sqrtf(x * x + y * y);
-            if (m > 1.f) {
-                x /= m;
-                y /= m;
-                m = 1.f;
-            }
-            g_state.x         = x;
-            g_state.y         = y;
-            g_state.magnitude = m;
-            g_state.angleDeg  = atan2f(y, x) * 180.f / PI;
-            if (g_state.angleDeg < 0) g_state.angleDeg += 360.f;
-            g_state.dir = (m < JOY_DEADZONE) ? JoyDir::Center : dirFromAngle(g_state.angleDeg);
-            if (g_state.calibrated) {  // senza centro valido la leva non comanda nulla
-                sx = shapeAxis(x);
-                sy = shapeAxis(y);
-            }
-
-            // pulsante (letto a parte: un errore sul pulsante non scarta gli assi)
-            // click = modalita' successiva, pressione lunga = HOME
-            bool btn;
-            if (g_joy.readButton(btn)) {
-                g_state.button = btn;
-                if (btn && !g_btnPrev) {
-                    g_btnDownMs = now;
-                    g_longFired = false;
-                }
-                if (btn && !g_longFired && now - g_btnDownMs >= JOY_LONGPRESS_MS) {
-                    g_longFired = true;
-                    cmds |= CMD_HOME;
-                }
-                if (!btn && g_btnPrev && !g_longFired) cmds |= CMD_NEXT_MODE;
-                g_btnPrev = btn;
-            } else {
-                g_state.button = g_btnPrev;  // stato precedente, nessun evento
-                g_state.joyErrors++;
-            }
-        } else {
-            g_state.joyErrors++;
-            if (++g_joyFailStreak >= 5) {
-                g_state.joyOk = false;  // tutti i servo si fermano finche' non torna
-                logPrintf("[JOY] perso il collegamento\n");
-            }
-        }
-    }
+    for (int k = 0; k < NUM_JOY; ++k) readJoystick(k, now, cmds);
 
     // --- comandi ---
     if (cmds & CMD_NEXT_MODE) g_state.mode = (g_state.mode + 1) % NUM_MODES;
@@ -310,23 +384,31 @@ void controlStep(float dt, uint32_t now) {
         g_state.homing = true;
         g_state.paused = false;
     }
-    // muovere decisamente la leva interrompe il ritorno a HOME
-    if (g_state.homing && !(cmds & CMD_HOME) && (fabsf(sx) > 0.5f || fabsf(sy) > 0.5f)) {
-        g_state.homing = false;
+    // muovere decisamente una leva interrompe il ritorno a HOME
+    if (g_state.homing && !(cmds & CMD_HOME)) {
+        for (int k = 0; k < NUM_JOY; ++k) {
+            if (fabsf(g_jr[k].sx) > 0.5f || fabsf(g_jr[k].sy) > 0.5f) g_state.homing = false;
+        }
+    }
+
+    // --- ingresso di ogni servo dagli assi dei joystick (modalita' attiva) ---
+    const ModeConfig& mode = MODES[g_state.mode];
+    float             input[NUM_SERVOS] = {};
+    if (!g_state.paused) {
+        for (int k = 0; k < NUM_JOY; ++k) {
+            // (assi a zero se il joystick manca o non e' calibrato)
+            const int8_t xs = mode.axis[k][0], ys = mode.axis[k][1];
+            if (xs >= 0) input[xs] = g_jr[k].sx;
+            if (ys >= 0) input[ys] = g_jr[k].sy;
+        }
     }
 
     // --- aggiornamento giunti ---
-    const ModeConfig& mode     = MODES[g_state.mode];
-    const bool        inputOn  = g_state.joyOk && g_state.calibrated && !g_state.paused;
-    bool              allHome  = true;
+    bool allHome = true;
     for (int i = 0; i < NUM_SERVOS; ++i) {
-        const ServoConfig& c = SERVOS[i];
-        JointRuntime&      j = g_joint[i];
-        float in = 0;
-        if (inputOn) {
-            if (mode.xServo == i) in = sx;
-            else if (mode.yServo == i) in = sy;
-        }
+        const ServoConfig& c  = SERVOS[i];
+        JointRuntime&      j  = g_joint[i];
+        const float        in = input[i];
         if (c.kind == ServoKind::Positional180) {
             if (g_state.homing) {
                 const float step = HOME_SPEED_DEG_S * dt;
@@ -381,23 +463,26 @@ void controlStep(float dt, uint32_t now) {
         g_state.currentValid = false;
     }
 
-    // --- LED del joystick: colore della modalita' (rosso in pausa) ---
-    if (g_state.joyOk) {
-        const uint32_t want =
-            scaleColor(g_state.paused ? LED_COLOR_PAUSE : mode.ledColor, LED_BRIGHTNESS);
-        if (want != g_ledSent && g_joy.setLed(want)) g_ledSent = want;
+    // --- LED dei joystick: colore della modalita' (rosso in pausa) ---
+    const uint32_t ledWant = scaleColor(g_state.paused ? LED_COLOR_PAUSE : mode.ledColor, LED_BRIGHTNESS);
+    for (int k = 0; k < NUM_JOY; ++k) {
+        JoyRuntime& jr = g_jr[k];
+        if (g_state.joy[k].ok && ledWant != jr.ledSent && jr.dev.setLed(ledWant)) jr.ledSent = ledWant;
     }
 
     // --- debug seriale ---
     if (DEBUG_SERIAL && now - g_lastDebugMs >= 250) {
         g_lastDebugMs = now;
         // una sola riga, scritta tutta insieme (o scartata se il PC non sta leggendo)
-        char line[200];
-        int  n = snprintf(line, sizeof(line),
-                          "joy=%d srv=%d raw=%5u,%5u xy=%+.2f,%+.2f %-12s btn=%d mode=%d%s%s",
-                          g_state.joyOk, g_state.servoOk, g_state.rawX, g_state.rawY, g_state.x,
-                          g_state.y, Arm::dirName(g_state.dir), g_state.button, g_state.mode + 1,
+        char line[224];
+        int  n = snprintf(line, sizeof(line), "srv=%d mode=%d%s%s", g_state.servoOk, g_state.mode + 1,
                           g_state.paused ? " PAUSA" : "", g_state.homing ? " HOME" : "");
+        for (int k = 0; k < NUM_JOY && n > 0 && n < (int)sizeof(line); ++k) {
+            const JoyStatus& st = g_state.joy[k];
+            n += snprintf(line + n, sizeof(line) - n, " | j%d=%d%s xy=%+.2f,%+.2f btn=%d", k + 1, st.ok,
+                          st.ok && !st.calibrated ? "(nocal)" : "", st.x, st.y, st.button);
+        }
+        if (n > 0 && n < (int)sizeof(line)) n += snprintf(line + n, sizeof(line) - n, " |");
         for (int i = 0; i < NUM_SERVOS && n > 0 && n < (int)sizeof(line); ++i) {
             n += snprintf(line + n, sizeof(line) - n, " ch%u=%u", SERVOS[i].channel, g_joint[i].pulse);
         }
@@ -441,7 +526,7 @@ void begin() {
     // Port A della CoreS3: bus I2C esterno gestito da M5Unified (separato dal bus interno)
     M5.Ex_I2C.begin(I2C_NUM_0, PORTA_SDA_PIN, PORTA_SCL_PIN);
 
-    g_joy.begin(&M5.Ex_I2C, JOY2_I2C_ADDR, I2C_FREQ_HZ);
+    for (int k = 0; k < NUM_JOY; ++k) g_jr[k].dev.begin(&M5.Ex_I2C, JOY_ADDR[k], I2C_FREQ_HZ);
     g_servos.begin(&M5.Ex_I2C, SERVO8_I2C_ADDR, I2C_FREQ_HZ);
 
     for (int i = 0; i < NUM_SERVOS; ++i) {
@@ -470,7 +555,10 @@ void getSnapshot(ArmSnapshot& out) {
 void requestNextMode() { g_cmds.fetch_or(CMD_NEXT_MODE); }
 void requestHome() { g_cmds.fetch_or(CMD_HOME); }
 void requestTogglePause() { g_cmds.fetch_or(CMD_PAUSE); }
-void requestRecalibrate() { g_cmds.fetch_or(CMD_RECAL); }
+void requestRecalibrate(int joy) {
+    if (joy >= 0 && joy < NUM_JOY) g_cmds.fetch_or(CMD_RECAL0 << joy);
+}
+void requestSetJoy2Address() { g_cmds.fetch_or(CMD_SET_ADDR); }
 
 const char* dirName(JoyDir d) {
     switch (d) {
