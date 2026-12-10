@@ -54,9 +54,17 @@ struct ArmSnapshot {
     uint8_t  mode    = 0;
     bool     paused  = false;
     bool     homing  = false;
-    ServoStatus servo[NUM_SERVOS] = {};
+    bool     menuActive = false;  // menu impostazioni aperto: leve e IMU non comandano
+    ServoStatus servo[NUM_CH] = {};  // per canale (i canali non usati restano a 0)
     float    currentA     = 0;
     bool     currentValid = false;
+
+    // IMU (solo se abilitata nelle impostazioni)
+    bool     imuOk     = false;  // collegata e inizializzata
+    bool     imuActive = false;  // sta comandando i servo in questo momento
+    uint32_t imuErrors = 0;
+    float    imuPitch  = 0;      // inclinazione avanti/indietro (gradi, filtrata)
+    float    imuRoll   = 0;      // inclinazione laterale (gradi, filtrata)
 
     // cambio indirizzo joystick 2: seq aumenta a ogni tentativo concluso
     uint8_t    addrSeq    = 0;
@@ -73,6 +81,12 @@ void requestHome();
 void requestTogglePause();
 void requestRecalibrate(int joy);       // joy = 0 / 1
 void requestSetJoy2Address();          // 0x63 -> 0x64 (collegare SOLO il joystick da cambiare)
+void requestImuZero();                 // la posizione attuale dell'IMU diventa lo "zero"
+
+// Menu impostazioni aperto: le leve e l'IMU non muovono i servo (HOME funziona).
+void setMenuActive(bool active);
+// Anteprima dal menu: il servo 180° sul canale ch va lentamente a deg (ch = -1: spenta).
+void setPreview(int ch, int deg);
 
 const char* dirName(JoyDir d);
 }  // namespace Arm

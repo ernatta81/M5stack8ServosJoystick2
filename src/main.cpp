@@ -2,21 +2,20 @@
 //  Braccio robotico con M5Stack CoreS3 SE + Unit 8Servos + Joystick2 Unit
 // -----------------------------------------------------------------------------
 //  Comandi:
-//    Joystick SX/DX/SU/GIU ...... muove i servo assegnati alla modalita' attiva
-//    Click pulsante joystick .... modalita' successiva
-//    Pressione lunga (1 s) ...... HOME (servo 180° in posizione di riposo)
-//    Tasto touch MODO > ......... modalita' successiva
-//    Tasto touch HOME ........... HOME
-//    Tasto touch STOP ........... pausa / riprendi (blocca tutti i servo)
-//    Tenere premuto sul cerchio . ricalibra il centro del joystick
+//    Leve dei due joystick ....... muovono i servo assegnati alla modalita' attiva
+//    Click pulsante joystick ..... modalita' successiva
+//    Pressione lunga (1 s) ....... HOME (servo 180° in posizione di riposo)
+//    Tasti touch ................. MODO > / HOME / STOP / MENU
+//    Tenere premuto un cerchio ... ricalibra il centro di quel joystick
 //
-//  Tutta la configurazione (canali, limiti, velocita', modalita') e' in
-//  include/config.h
+//  Le impostazioni si cambiano dal MENU a schermo e restano salvate nella
+//  memoria interna; i valori di fabbrica sono in include/config.h
 // =============================================================================
 #include <M5Unified.h>
 
 #include "arm.h"
 #include "serial_log.h"
+#include "settings.h"
 #include "ui.h"
 
 void setup() {
@@ -33,7 +32,8 @@ void setup() {
     Ui::showSplash("Avvio in corso...", "Non toccare il joystick");
     delay(300);
 
-    Arm::begin();  // I2C Port A, calibrazione joystick, servo in HOME, task di controllo
+    Settings::begin();  // impostazioni salvate (o valori di fabbrica)
+    Arm::begin();       // I2C Port A, calibrazione joystick, servo in HOME, task di controllo
     Ui::begin();
 }
 

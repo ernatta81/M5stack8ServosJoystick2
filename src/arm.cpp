@@ -7,8 +7,10 @@
 #include <algorithm>
 #include <atomic>
 
+#include "imu_mpu6886.h"
 #include "joystick2.h"
 #include "serial_log.h"
+#include "settings.h"
 #include "unit_8servos.h"
 
 namespace {
@@ -21,7 +23,8 @@ enum : uint32_t {
     CMD_HOME      = 1u << 1,
     CMD_PAUSE     = 1u << 2,
     CMD_SET_ADDR  = 1u << 3,
-    CMD_RECAL0    = 1u << 4,  // + indice del joystick
+    CMD_IMU_ZERO  = 1u << 4,
+    CMD_RECAL0    = 1u << 5,  // + indice del joystick
 };
 
 std::atomic<uint32_t> g_cmds{0};
@@ -30,6 +33,15 @@ ArmSnapshot           g_shared;  // copia pubblicata per la UI (protetta da g_mu
 ArmSnapshot           g_state;   // stato di lavoro del task di controllo
 
 Unit8Servos g_servos;
+ImuMpu6886  g_imu;
+
+// impostazioni in uso (copia locale, aggiornata quando cambia Settings::revision())
+SettingsData g_set;
+uint32_t     g_setRev = 0;
+
+std::atomic<bool> g_menuActive{false};
+std::atomic<int>  g_previewCh{-1};
+std::atomic<int>  g_previewDeg{90};
 
 // Stato di lavoro di ogni joystick (posseduto dal task di controllo)
 struct JoyRuntime {
@@ -52,7 +64,15 @@ struct JointRuntime {
     uint16_t pulse     = 1500;
     uint16_t sentPulse = 0;   // 0 = mai inviato
 };
-JointRuntime g_joint[NUM_SERVOS];
+JointRuntime g_joint[NUM_CH];
+
+// IMU
+uint8_t g_imuFailStreak = 0;
+bool    g_imuWasActive  = false;
+bool    g_imuRezero     = true;
+bool    g_imuFiltValid  = false;
+float   g_imuRefPitch = 0, g_imuRefRoll = 0;
+float   g_imuBasePitchPos = 90, g_imuBaseRollPos = 90;
 
 uint8_t  g_servoFailStreak = 0;
 uint32_t g_lastRetryMs     = 0;
@@ -84,13 +104,31 @@ float normAxis(int32_t dev, float& spanPos, float& spanNeg) {
     return clampf(dev / spanNeg, -1.f, 0.f);
 }
 
+float deadzone() { return g_set.deadzonePct / 100.f; }
+
 // Zona morta + curva "expo" per avere precisione vicino al centro.
 float shapeAxis(float v) {
-    float a = fabsf(v);
-    if (a < JOY_DEADZONE) return 0.f;
-    a = (a - JOY_DEADZONE) / (1.f - JOY_DEADZONE);
-    a = (1.f - JOY_EXPO) * a + JOY_EXPO * a * a * a;
+    const float dz   = deadzone();
+    const float expo = g_set.expoPct / 100.f;
+    float       a    = fabsf(v);
+    if (a < dz) return 0.f;
+    a = (a - dz) / (1.f - dz);
+    a = (1.f - expo) * a + expo * a * a * a;
     return copysignf(a, v);
+}
+
+ServoKind kindOf(int ch) { return (ServoKind)g_set.servo[ch].kind; }
+
+// angolo riportato nell'intervallo -180..+180
+float wrap180(float a) {
+    while (a > 180.f) a -= 360.f;
+    while (a < -180.f) a += 360.f;
+    return a;
+}
+
+// muove pos verso target di al massimo step
+float approach(float pos, float target, float step) {
+    return pos + clampf(target - pos, -step, step);
 }
 
 JoyDir dirFromAngle(float angleDeg) {
@@ -103,12 +141,12 @@ JoyDir dirFromAngle(float angleDeg) {
 }
 
 uint16_t computePulse(int i) {
-    const ServoConfig&  c = SERVOS[i];
-    const JointRuntime& j = g_joint[i];
+    const ServoSettings& c = g_set.servo[i];
+    const JointRuntime&  j = g_joint[i];
     float us;
-    if (c.kind == ServoKind::Positional180) {
-        const float deg = c.invert ? 180.f - j.pos : j.pos;
-        us              = c.pulseMinUs + (float)(c.pulseMaxUs - c.pulseMinUs) * deg / 180.f;
+    if (kindOf(i) == ServoKind::Positional180) {
+        // (il verso invertito agisce sui comandi, non sull'impulso: limiti e HOME restano reali)
+        us = c.pulseMinUs + (float)(c.pulseMaxUs - c.pulseMinUs) * j.pos / 180.f;
     } else {
         const float s = c.invert ? -j.speed : j.speed;
         us            = c.stopUs + s * c.spanUs;
@@ -183,16 +221,37 @@ void joyLost(int k) {
     g_jr[k].sx = g_jr[k].sy = 0;
 }
 
+// Prepara il canale ch secondo il suo tipo:
+//  servo 180°/360° -> modalita' servo + impulso iniziale
+//  non usato       -> ingresso digitale (nessun impulso: il servo eventualmente collegato e' libero)
+bool configureChannel(int ch) {
+    JointRuntime& j = g_joint[ch];
+    if (kindOf(ch) == ServoKind::Unused) {
+        j.sentPulse = 0;
+        return g_servos.setChannelMode(ch, Unit8Servos::DIGITAL_INPUT);
+    }
+    j.pulse = computePulse(ch);
+    if (!g_servos.setChannelMode(ch, Unit8Servos::SERVO_CTL)) return false;
+    delay(10);  // il firmware della unit ha bisogno di qualche ms per cambiare modalita'
+    if (!g_servos.setPulse(ch, j.pulse)) return false;
+    j.sentPulse = j.pulse;
+    return true;
+}
+
+// Posizione di partenza di un canale (servo 180° in HOME, 360° fermo)
+void resetJoint(int ch) {
+    const ServoSettings& c = g_set.servo[ch];
+    g_joint[ch].pos        = c.homeDeg;
+    g_joint[ch].speed      = 0.f;
+    g_joint[ch].pulse      = computePulse(ch);
+}
+
 // Attiva i canali uno alla volta: i servo 180° scattano alla loro posizione in
 // momenti diversi, evitando un picco di corrente che fa calare la tensione.
 bool initServos() {
-    for (int i = 0; i < NUM_SERVOS; ++i) {
-        g_joint[i].pulse = computePulse(i);
-        if (!g_servos.setChannelMode(SERVOS[i].channel, Unit8Servos::SERVO_CTL)) return false;
-        delay(10);  // il firmware della unit ha bisogno di qualche ms per cambiare modalita'
-        if (!g_servos.setPulse(SERVOS[i].channel, g_joint[i].pulse)) return false;
-        g_joint[i].sentPulse = g_joint[i].pulse;
-        if (SERVOS[i].kind == ServoKind::Positional180) delay(SERVO_STAGGER_MS);
+    for (int i = 0; i < NUM_CH; ++i) {
+        if (!configureChannel(i)) return false;
+        if (kindOf(i) == ServoKind::Positional180) delay(SERVO_STAGGER_MS);
     }
     g_servoFailStreak = 0;
     return true;
@@ -200,6 +259,7 @@ bool initServos() {
 
 bool anyMissing() {
     if (!g_state.servoOk) return true;
+    if (g_set.imu.enabled && !g_state.imuOk) return true;
     for (int k = 0; k < NUM_JOY; ++k) {
         if (!g_state.joy[k].ok) return true;
     }
@@ -229,6 +289,15 @@ void tryConnect() {
     }
     for (int k = 0; k < NUM_JOY; ++k) {
         if (g_state.joy[k].ok && !g_state.joy[k].calibrated) calibrateCenter(k);
+    }
+    if (g_set.imu.enabled && !g_state.imuOk && g_imu.probe()) {
+        if (g_imu.init()) {
+            g_state.imuOk  = true;
+            g_imuFailStreak = 0;
+            g_imuFiltValid  = false;
+            g_imuRezero     = true;
+            logPrintf("[IMU] MPU6886 trovata a 0x%02X\n", IMU_I2C_ADDR);
+        }
     }
 
     // scansione diagnostica del bus: solo se manca qualcosa, al massimo ogni 5 s
@@ -296,13 +365,14 @@ void readJoystick(int k, uint32_t now, uint32_t& cmds) {
 
     int32_t dx = (int32_t)rx - st.centerX;
     int32_t dy = (int32_t)st.centerY - ry;  // ADC piu' basso = leva in SU
-    if (JOY_SWAP_XY[k]) {
+    const JoySettings& js = g_set.joy[k];
+    if (js.swapXY) {
         const int32_t t = dx;
         dx              = dy;
         dy              = t;
     }
-    if (JOY_INVERT_X[k]) dx = -dx;
-    if (JOY_INVERT_Y[k]) dy = -dy;
+    if (js.invertX) dx = -dx;
+    if (js.invertY) dy = -dy;
 
     float x = normAxis(dx, jr.spanPosX, jr.spanNegX);
     float y = normAxis(dy, jr.spanPosY, jr.spanNegY);
@@ -317,7 +387,7 @@ void readJoystick(int k, uint32_t now, uint32_t& cmds) {
     st.magnitude = m;
     st.angleDeg  = atan2f(y, x) * 180.f / PI;
     if (st.angleDeg < 0) st.angleDeg += 360.f;
-    st.dir = (m < JOY_DEADZONE) ? JoyDir::Center : dirFromAngle(st.angleDeg);
+    st.dir = (m < deadzone() || m < 0.02f) ? JoyDir::Center : dirFromAngle(st.angleDeg);
     if (st.calibrated) {  // senza centro valido la leva non comanda nulla
         jr.sx = shapeAxis(x);
         jr.sy = shapeAxis(y);
@@ -343,6 +413,66 @@ void readJoystick(int k, uint32_t now, uint32_t& cmds) {
     jr.btnPrev = btn;
 }
 
+// Applica le impostazioni cambiate dal menu (eseguito dal task di controllo).
+void applySettings() {
+    const uint32_t rev = Settings::revision();
+    if (rev == g_setRev) return;
+    g_setRev = rev;
+    SettingsData nd;
+    Settings::get(nd);
+
+    bool kindChanged[NUM_CH];
+    for (int i = 0; i < NUM_CH; ++i) kindChanged[i] = nd.servo[i].kind != g_set.servo[i].kind;
+    if (nd.imu.enabled != g_set.imu.enabled) {
+        g_state.imuOk = false;  // (ri)collegamento al prossimo tentativo
+        g_lastRetryMs = 0;
+    }
+    g_set = nd;
+
+    for (int i = 0; i < NUM_CH; ++i) {
+        JointRuntime&        j = g_joint[i];
+        const ServoSettings& c = g_set.servo[i];
+        if (kindChanged[i]) {
+            resetJoint(i);
+            if (g_state.servoOk && !configureChannel(i)) {
+                g_state.servoErrors++;
+                g_state.servoOk = false;  // reinizializza tutti i canali alla riconnessione
+            }
+            logPrintf("[CFG] CH%d: nuovo tipo %u\n", i, c.kind);
+        }
+        // (se i nuovi limiti escludono la posizione attuale, il servo ci rientra lentamente
+        //  nel ciclo di controllo: niente scatti)
+    }
+    g_imuRezero = true;  // assegnazione o sensibilita' dell'IMU possono essere cambiate
+}
+
+// Legge l'IMU e calcola l'inclinazione filtrata.
+void readImu() {
+    if (!g_set.imu.enabled || !g_state.imuOk) return;
+    float ax, ay, az;
+    if (!g_imu.readAccel(ax, ay, az) || (ax == 0 && ay == 0 && az == 0)) {
+        g_state.imuErrors++;
+        if (++g_imuFailStreak >= 5) {
+            g_state.imuOk = false;  // i servo dell'IMU restano fermi finche' non torna
+            logPrintf("[IMU] perso il collegamento\n");
+        }
+        return;
+    }
+    g_imuFailStreak = 0;
+    const float pitch = atan2f(-ax, sqrtf(ay * ay + az * az)) * 180.f / PI;
+    const float roll  = atan2f(ay, az) * 180.f / PI;
+    const float alpha = 1.f / g_set.imu.filter;  // 1 = nessun filtro
+    if (!g_imuFiltValid) {
+        g_state.imuPitch = pitch;
+        g_state.imuRoll  = roll;
+        g_imuFiltValid   = true;
+    } else {
+        // differenze riportate in +-180: niente salti quando l'angolo passa da +179 a -179
+        g_state.imuPitch = wrap180(g_state.imuPitch + wrap180(pitch - g_state.imuPitch) * alpha);
+        g_state.imuRoll  = wrap180(g_state.imuRoll + wrap180(roll - g_state.imuRoll) * alpha);
+    }
+}
+
 void publish() {
     if (xSemaphoreTake(g_mutex, pdMS_TO_TICKS(5)) == pdTRUE) {
         g_shared = g_state;
@@ -357,9 +487,13 @@ void controlStep(float dt, uint32_t now) {
     uint32_t cmds = g_cmds.exchange(0);
     g_state.loopCount++;
 
+    applySettings();
+    const bool menu = g_menuActive.load();
+    g_state.menuActive = menu;
+
     // --- riconnessione automatica ---
     // (anche per ritentare la calibrazione del centro se non e' ancora riuscita)
-    bool needRetry = !g_state.servoOk;
+    bool needRetry = !g_state.servoOk || (g_set.imu.enabled && !g_state.imuOk);
     for (int k = 0; k < NUM_JOY; ++k) needRetry |= !g_state.joy[k].ok || !g_state.joy[k].calibrated;
     if (needRetry && (g_lastRetryMs == 0 || now - g_lastRetryMs >= 1000)) {
         g_lastRetryMs = now ? now : 1;
@@ -367,12 +501,17 @@ void controlStep(float dt, uint32_t now) {
     }
 
     if (cmds & CMD_SET_ADDR) setJoy2Address();
+    if (cmds & CMD_IMU_ZERO) g_imuRezero = true;
     for (int k = 0; k < NUM_JOY; ++k) {
         if ((cmds & (CMD_RECAL0 << k)) && g_state.joy[k].ok) calibrateCenter(k);
     }
 
-    // --- lettura joystick ---
-    for (int k = 0; k < NUM_JOY; ++k) readJoystick(k, now, cmds);
+    // --- lettura joystick e IMU ---
+    // (con il menu aperto i pulsanti dei joystick non cambiano modalita' e non fanno HOME)
+    uint32_t joyCmds = 0;
+    for (int k = 0; k < NUM_JOY; ++k) readJoystick(k, now, joyCmds);
+    if (!menu) cmds |= joyCmds;
+    readImu();
 
     // --- comandi ---
     if (cmds & CMD_NEXT_MODE) g_state.mode = (g_state.mode + 1) % NUM_MODES;
@@ -384,44 +523,91 @@ void controlStep(float dt, uint32_t now) {
         g_state.homing = true;
         g_state.paused = false;
     }
+    const bool inputOn = !g_state.paused && !menu;  // leve e IMU comandano i servo
     // muovere decisamente una leva interrompe il ritorno a HOME
-    if (g_state.homing && !(cmds & CMD_HOME)) {
+    if (g_state.homing && !(cmds & CMD_HOME) && inputOn) {
         for (int k = 0; k < NUM_JOY; ++k) {
             if (fabsf(g_jr[k].sx) > 0.5f || fabsf(g_jr[k].sy) > 0.5f) g_state.homing = false;
         }
     }
 
-    // --- ingresso di ogni servo dagli assi dei joystick (modalita' attiva) ---
+    // --- ingresso di ogni canale dagli assi dei joystick (modalita' attiva) ---
     const ModeConfig& mode = MODES[g_state.mode];
-    float             input[NUM_SERVOS] = {};
-    if (!g_state.paused) {
+    float             input[NUM_CH] = {};
+    if (inputOn) {
         for (int k = 0; k < NUM_JOY; ++k) {
             // (assi a zero se il joystick manca o non e' calibrato)
-            const int8_t xs = mode.axis[k][0], ys = mode.axis[k][1];
-            if (xs >= 0) input[xs] = g_jr[k].sx;
-            if (ys >= 0) input[ys] = g_jr[k].sy;
+            const int8_t xs = g_set.axis[g_state.mode][k][0], ys = g_set.axis[g_state.mode][k][1];
+            if (xs >= 0 && xs < NUM_CH) input[xs] = g_jr[k].sx;
+            if (ys >= 0 && ys < NUM_CH) input[ys] = g_jr[k].sy;
         }
     }
 
+    // --- IMU: i servo assegnati seguono l'inclinazione ---
+    const int  previewCh = g_previewCh.load();
+    const int  pitchCh   = g_set.imu.pitchCh, rollCh = g_set.imu.rollCh;
+    const bool imuActive = g_set.imu.enabled && g_state.imuOk && g_imuFiltValid && inputOn &&
+                           !g_state.homing && previewCh < 0;
+    g_state.imuActive = imuActive;
+    float imuTarget[NUM_CH];
+    for (int i = 0; i < NUM_CH; ++i) imuTarget[i] = g_joint[i].pos;
+    if (imuActive) {
+        // quando l'IMU inizia a comandare (o con AZZERA) la posizione attuale diventa lo zero:
+        // nessuno scatto, i servo partono da dove si trovano
+        if (!g_imuWasActive || g_imuRezero) {
+            g_imuRefPitch     = g_state.imuPitch;
+            g_imuRefRoll      = g_state.imuRoll;
+            g_imuBasePitchPos = pitchCh >= 0 ? g_joint[pitchCh].pos : 90.f;
+            g_imuBaseRollPos  = rollCh >= 0 ? g_joint[rollCh].pos : 90.f;
+            g_imuRezero       = false;
+        }
+        const float sens = g_set.imu.sensX10 / 10.f;
+        if (pitchCh >= 0) {
+            const float sg = (g_set.imu.invertPitch ? -1.f : 1.f) * (g_set.servo[pitchCh].invert ? -1.f : 1.f);
+            imuTarget[pitchCh] = g_imuBasePitchPos + sg * sens * wrap180(g_state.imuPitch - g_imuRefPitch);
+        }
+        if (rollCh >= 0) {
+            const float sg = (g_set.imu.invertRoll ? -1.f : 1.f) * (g_set.servo[rollCh].invert ? -1.f : 1.f);
+            imuTarget[rollCh] = g_imuBaseRollPos + sg * sens * wrap180(g_state.imuRoll - g_imuRefRoll);
+        }
+    }
+    g_imuWasActive = imuActive;
+
     // --- aggiornamento giunti ---
     bool allHome = true;
-    for (int i = 0; i < NUM_SERVOS; ++i) {
-        const ServoConfig& c  = SERVOS[i];
-        JointRuntime&      j  = g_joint[i];
-        const float        in = input[i];
-        if (c.kind == ServoKind::Positional180) {
-            if (g_state.homing) {
-                const float step = HOME_SPEED_DEG_S * dt;
-                const float err  = c.homeDeg - j.pos;
-                j.pos += clampf(err, -step, step);
+    for (int i = 0; i < NUM_CH; ++i) {
+        const ServoSettings& c  = g_set.servo[i];
+        JointRuntime&        j  = g_joint[i];
+        const float          in = input[i];
+        const ServoKind      kd = kindOf(i);
+        if (kd == ServoKind::Unused) {
+            g_state.servo[i] = ServoStatus{0.f, 0};
+            continue;
+        }
+        if (kd == ServoKind::Positional180) {
+            const bool  imuDriven = imuActive && (i == pitchCh || i == rollCh);
+            const float lo = c.minDeg, hi = c.maxDeg;
+            const float cmd = c.invert ? -in : in;  // verso invertito
+            if (j.pos < lo - 0.01f || j.pos > hi + 0.01f) {
+                // fuori dai limiti (appena cambiati dal menu): rientra lentamente
+                j.pos = approach(j.pos, clampf(j.pos, lo, hi), PREVIEW_SPEED_DEG_S * dt);
+            } else if (i == previewCh) {
+                // anteprima dal menu: va lentamente al valore che si sta regolando
+                j.pos = approach(j.pos, (float)g_previewDeg.load(), PREVIEW_SPEED_DEG_S * dt);
+            } else if (g_state.homing) {
+                j.pos = approach(j.pos, c.homeDeg, g_set.homeSpeedDegS * dt);
                 if (fabsf(c.homeDeg - j.pos) > 0.05f) allHome = false;
-            } else {
-                j.pos += in * c.maxSpeedDegS * dt;
+            } else if (imuDriven) {
+                j.pos = approach(j.pos, clampf(imuTarget[i], c.minDeg, c.maxDeg), c.speedDegS * dt);
+            } else if (inputOn && cmd != 0.f) {
+                j.pos += cmd * c.speedDegS * dt;
+            } else if (inputOn && c.autoHome) {
+                j.pos = approach(j.pos, c.homeDeg, c.speedDegS * dt);  // leva rilasciata: torna in HOME
             }
-            j.pos = clampf(j.pos, c.minDeg, c.maxDeg);
+            if (j.pos >= lo - 0.01f && j.pos <= hi + 0.01f) j.pos = clampf(j.pos, lo, hi);
             g_state.servo[i].value = j.pos;
         } else {
-            j.speed                = g_state.homing ? 0.f : in;
+            j.speed                = (g_state.homing || i == previewCh) ? 0.f : in;
             g_state.servo[i].value = j.speed;
         }
         j.pulse                = computePulse(i);
@@ -434,10 +620,11 @@ void controlStep(float dt, uint32_t now) {
     if (refresh) g_lastRefreshMs = now;
     if (g_state.servoOk) {
         bool fail = false;
-        for (int i = 0; i < NUM_SERVOS; ++i) {
+        for (int i = 0; i < NUM_CH; ++i) {
+            if (kindOf(i) == ServoKind::Unused) continue;
             JointRuntime& j = g_joint[i];
             if (refresh || j.pulse != j.sentPulse) {
-                if (g_servos.setPulse(SERVOS[i].channel, j.pulse)) j.sentPulse = j.pulse;
+                if (g_servos.setPulse(i, j.pulse)) j.sentPulse = j.pulse;
                 else fail = true;
             }
         }
@@ -474,7 +661,7 @@ void controlStep(float dt, uint32_t now) {
     if (DEBUG_SERIAL && now - g_lastDebugMs >= 250) {
         g_lastDebugMs = now;
         // una sola riga, scritta tutta insieme (o scartata se il PC non sta leggendo)
-        char line[224];
+        char line[240];
         int  n = snprintf(line, sizeof(line), "srv=%d mode=%d%s%s", g_state.servoOk, g_state.mode + 1,
                           g_state.paused ? " PAUSA" : "", g_state.homing ? " HOME" : "");
         for (int k = 0; k < NUM_JOY && n > 0 && n < (int)sizeof(line); ++k) {
@@ -483,8 +670,13 @@ void controlStep(float dt, uint32_t now) {
                           st.ok && !st.calibrated ? "(nocal)" : "", st.x, st.y, st.button);
         }
         if (n > 0 && n < (int)sizeof(line)) n += snprintf(line + n, sizeof(line) - n, " |");
-        for (int i = 0; i < NUM_SERVOS && n > 0 && n < (int)sizeof(line); ++i) {
-            n += snprintf(line + n, sizeof(line) - n, " ch%u=%u", SERVOS[i].channel, g_joint[i].pulse);
+        for (int i = 0; i < NUM_CH && n > 0 && n < (int)sizeof(line); ++i) {
+            if (kindOf(i) == ServoKind::Unused) continue;
+            n += snprintf(line + n, sizeof(line) - n, " ch%d=%u", i, g_joint[i].pulse);
+        }
+        if (g_set.imu.enabled && n > 0 && n < (int)sizeof(line)) {
+            n += snprintf(line + n, sizeof(line) - n, " imu=%d%s p=%+.0f r=%+.0f", g_state.imuOk,
+                          g_state.imuActive ? "*" : "", g_state.imuPitch, g_state.imuRoll);
         }
         if (g_state.currentValid && n > 0 && n < (int)sizeof(line)) {
             snprintf(line + n, sizeof(line) - n, " I=%.2fA", g_state.currentA);
@@ -528,13 +720,16 @@ void begin() {
 
     for (int k = 0; k < NUM_JOY; ++k) g_jr[k].dev.begin(&M5.Ex_I2C, JOY_ADDR[k], I2C_FREQ_HZ);
     g_servos.begin(&M5.Ex_I2C, SERVO8_I2C_ADDR, I2C_FREQ_HZ);
+    g_imu.begin(&M5.Ex_I2C, IMU_I2C_ADDR, I2C_FREQ_HZ);
 
-    for (int i = 0; i < NUM_SERVOS; ++i) {
-        g_joint[i].pos   = SERVOS[i].kind == ServoKind::Positional180 ? SERVOS[i].homeDeg : 0.f;
-        g_joint[i].speed = 0.f;
-        g_joint[i].pulse = computePulse(i);
-        g_state.servo[i].value = SERVOS[i].kind == ServoKind::Positional180 ? g_joint[i].pos : 0.f;
-        g_state.servo[i].pulse = g_joint[i].pulse;
+    g_setRev = Settings::revision();
+    Settings::get(g_set);
+
+    for (int i = 0; i < NUM_CH; ++i) {
+        resetJoint(i);
+        const bool pos180       = kindOf(i) == ServoKind::Positional180;
+        g_state.servo[i].value = pos180 ? g_joint[i].pos : 0.f;
+        g_state.servo[i].pulse = kindOf(i) == ServoKind::Unused ? 0 : g_joint[i].pulse;
     }
 
     tryConnect();
@@ -559,6 +754,12 @@ void requestRecalibrate(int joy) {
     if (joy >= 0 && joy < NUM_JOY) g_cmds.fetch_or(CMD_RECAL0 << joy);
 }
 void requestSetJoy2Address() { g_cmds.fetch_or(CMD_SET_ADDR); }
+void requestImuZero() { g_cmds.fetch_or(CMD_IMU_ZERO); }
+void setMenuActive(bool active) { g_menuActive.store(active); }
+void setPreview(int ch, int deg) {
+    g_previewDeg.store(deg);
+    g_previewCh.store(ch >= 0 && ch < NUM_CH ? ch : -1);
+}
 
 const char* dirName(JoyDir d) {
     switch (d) {

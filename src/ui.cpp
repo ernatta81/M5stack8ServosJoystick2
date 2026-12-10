@@ -5,16 +5,18 @@
 
 #include "arm.h"
 #include "config.h"
+#include "menu.h"
 #include "serial_log.h"
+#include "settings.h"
+#include "ui_style.h"
 
 namespace {
+
+using namespace UiStyle;
 
 // ----------------------------------------------------------------------------
 //  Layout e colori
 // ----------------------------------------------------------------------------
-constexpr int SCREEN_W = 320;
-constexpr int SCREEN_H = 240;
-
 constexpr int HEADER_H = 26;
 
 // due cerchi joystick affiancati nella meta' sinistra
@@ -25,7 +27,7 @@ constexpr int JOY_R           = 35;
 constexpr int LIST_X   = 164;  // pannello servo
 constexpr int LIST_Y   = 29;
 constexpr int LIST_W   = 152;
-constexpr int ROW_H    = 29;
+constexpr int SRV_LIST_H   = 175;  // altezza disponibile per l'elenco dei servo
 
 // finestra di conferma per il cambio di indirizzo del joystick 2
 constexpr int DLG_X = 14, DLG_Y = 34, DLG_W = 292, DLG_H = 166;
@@ -33,26 +35,10 @@ constexpr int DLG_X = 14, DLG_Y = 34, DLG_W = 292, DLG_H = 166;
 constexpr int BTN_Y = 206;
 constexpr int BTN_H = 30;
 
-constexpr uint16_t C_BG      = lgfx::color565(10, 12, 18);
-constexpr uint16_t C_HEADER  = lgfx::color565(24, 28, 40);
-constexpr uint16_t C_PANEL   = lgfx::color565(26, 30, 42);
-constexpr uint16_t C_GRID    = lgfx::color565(55, 62, 80);
-constexpr uint16_t C_RING    = lgfx::color565(110, 120, 145);
-constexpr uint16_t C_TEXT    = lgfx::color565(235, 238, 245);
-constexpr uint16_t C_DIM     = lgfx::color565(130, 138, 158);
-constexpr uint16_t C_BAR_BG  = lgfx::color565(48, 54, 70);
-constexpr uint16_t C_OK      = lgfx::color565(40, 190, 90);
-constexpr uint16_t C_ERR     = lgfx::color565(220, 50, 50);
-constexpr uint16_t C_WARN    = lgfx::color565(240, 180, 30);
-constexpr uint16_t C_BTN     = lgfx::color565(48, 56, 76);
-constexpr uint16_t C_BTN_ON  = lgfx::color565(235, 238, 245);
-constexpr uint16_t C_STOP    = lgfx::color565(190, 40, 40);
-constexpr uint16_t C_RESUME  = lgfx::color565(30, 150, 70);
-constexpr uint16_t C_ERRBOX  = lgfx::color565(70, 20, 24);
-
 M5Canvas    g_canvas(&M5.Display);
 bool        g_canvasOk = false;
-ArmSnapshot g_snap;
+ArmSnapshot  g_snap;
+SettingsData g_set;  // impostazioni attuali (rilette a ogni fotogramma)
 
 uint32_t g_lastFrameMs  = 0;
 int      g_flashBtn     = -1;
@@ -66,13 +52,12 @@ bool     g_addrPending     = false;  // in attesa dell'esito del cambio indirizz
 uint8_t  g_addrSeqAtReq    = 0;
 uint32_t g_addrPendingFrom = 0;
 
-struct Button {
-    int x, y, w, h;
-};
-const Button BUTTONS[3] = {
-    {4, BTN_Y, 100, BTN_H},    // MODO
-    {110, BTN_Y, 100, BTN_H},  // HOME
-    {216, BTN_Y, 100, BTN_H},  // STOP / RIPRENDI
+constexpr int NUM_BUTTONS = 4;
+const Button  BUTTONS[NUM_BUTTONS] = {
+    {4, BTN_Y, 75, BTN_H},    // MODO
+    {83, BTN_Y, 75, BTN_H},   // HOME
+    {162, BTN_Y, 75, BTN_H},  // STOP / RIPRENDI
+    {241, BTN_Y, 75, BTN_H},  // MENU impostazioni
 };
 const Button DLG_CANCEL  = {DLG_X + 12, DLG_Y + DLG_H - 42, 126, 32};
 const Button DLG_CONFIRM = {DLG_X + DLG_W - 138, DLG_Y + DLG_H - 42, 126, 32};
@@ -85,10 +70,6 @@ uint32_t dimColor(uint32_t rgb, float f) {
     const uint32_t g = (uint32_t)(((rgb >> 8) & 0xFF) * f);
     const uint32_t b = (uint32_t)((rgb & 0xFF) * f);
     return (r << 16) | (g << 8) | b;
-}
-
-bool inRect(int px, int py, const Button& b) {
-    return px >= b.x && px < b.x + b.w && py >= b.y && py < b.y + b.h;
 }
 
 void toast(const char* msg, uint32_t ms = 1500) {
@@ -144,18 +125,22 @@ const char* dirShort(JoyDir d) {
     }
 }
 
-// Asse che comanda il servo i nella modalita' attiva: "1X", "2Y"... (nullptr = nessuno)
-const char* axisLabel(const ModeConfig& m, int servo, int* joyOut) {
+// Asse che comanda il canale ch nella modalita' attiva: "1X", "2Y"... (nullptr = nessuno)
+const char* axisLabel(uint8_t mode, int ch, int* joyOut) {
     static const char* labels[NUM_JOY][2] = {{"1X", "1Y"}, {"2X", "2Y"}};
     for (int k = 0; k < NUM_JOY; ++k) {
         for (int a = 0; a < 2; ++a) {
-            if (m.axis[k][a] == servo) {
+            if (g_set.axis[mode % NUM_MODES][k][a] == ch) {
                 if (joyOut) *joyOut = k;
                 return labels[k][a];
             }
         }
     }
     return nullptr;
+}
+
+bool imuChannel(int ch) {
+    return g_set.imu.enabled && ch >= 0 && (ch == g_set.imu.pitchCh || ch == g_set.imu.rollCh);
 }
 
 // ----------------------------------------------------------------------------
@@ -174,9 +159,20 @@ void drawHeader(LovyanGFX& c) {
     c.setTextColor(TFT_BLACK);
     c.drawString(badge, 19, 13);
 
+    c.setFont(&fonts::Font2);
     c.setTextDatum(textdatum_t::middle_left);
     c.setTextColor(C_TEXT);
     c.drawString(MODES[s.mode % NUM_MODES].name, 40, 13);
+
+    // IMU (solo se abilitata): verde = sta comandando, giallo = collegata, rosso = non trovata
+    if (g_set.imu.enabled) {
+        c.setFont(&fonts::Font0);
+        c.setTextDatum(textdatum_t::middle_center);
+        const uint16_t bg = !s.imuOk ? C_ERR : (s.imuActive ? C_OK : C_WARN);
+        c.fillRoundRect(132, 5, 28, 16, 4, bg);
+        c.setTextColor(bg == C_WARN ? TFT_BLACK : TFT_WHITE);
+        c.drawString("IMU", 146, 13);
+    }
 
     // stato collegamenti (giallo = joystick collegato ma centro non ancora calibrato)
     c.setFont(&fonts::Font0);
@@ -316,54 +312,82 @@ void drawJoyFooter(LovyanGFX& c) {
 void drawDegree(LovyanGFX& c, int x, int y, uint16_t color) { c.drawCircle(x, y, 2, color); }
 
 void drawServoList(LovyanGFX& c) {
-    const ArmSnapshot& s    = g_snap;
-    const ModeConfig&  mode = MODES[s.mode % NUM_MODES];
-    const uint32_t     col  = s.paused ? (uint32_t)0x606060 : modeColor(s.mode);
+    const ArmSnapshot& s   = g_snap;
+    const uint32_t     col = s.paused ? (uint32_t)0x606060 : modeColor(s.mode);
 
-    for (int i = 0; i < NUM_SERVOS && i < 6; ++i) {
-        const ServoConfig& cfg = SERVOS[i];
-        const int          y0  = LIST_Y + i * ROW_H;
-        int                joy = -1;
-        const char*        ax  = axisLabel(mode, i, &joy);
-        // attivo = comandato da un joystick collegato e calibrato, braccio non in pausa
-        const bool active = ax && !s.paused && s.joy[joy].ok && s.joy[joy].calibrated;
+    // solo i canali usati; con piu' di 6 servo le righe diventano compatte
+    int used[NUM_CH], n = 0;
+    for (int ch = 0; ch < NUM_CH; ++ch) {
+        if (g_set.servo[ch].kind != (uint8_t)ServoKind::Unused) used[n++] = ch;
+    }
+    const bool compact = n > 6;
+    const int  rowH    = compact ? SRV_LIST_H / 8 : 29;
 
-        if (active) c.fillRoundRect(LIST_X, y0, LIST_W, ROW_H - 2, 5, dimColor(col, 0.22f));
-        else c.fillRoundRect(LIST_X, y0, LIST_W, ROW_H - 2, 5, C_PANEL);
+    if (n == 0) {
+        c.setFont(&fonts::Font2);
+        c.setTextDatum(textdatum_t::middle_center);
+        c.setTextColor(C_DIM);
+        c.drawString("nessun servo attivo", LIST_X + LIST_W / 2, LIST_Y + 60);
+        c.drawString("(MENU > SERVO)", LIST_X + LIST_W / 2, LIST_Y + 80);
+    }
 
-        // badge asse (1X, 1Y, 2X, 2Y) + canale sotto
+    for (int r = 0; r < n; ++r) {
+        const int            ch  = used[r];
+        const ServoSettings& cfg = g_set.servo[ch];
+        const bool           p180 = cfg.kind == (uint8_t)ServoKind::Positional180;
+        const int            y0  = LIST_Y + r * rowH;
+        int                  joy = -1;
+        // IMU collegata: comanda lei questo servo; se manca, lo comandano i joystick
+        const bool           byImu = imuChannel(ch) && p180 && s.imuOk;
+        const char*          ax  = byImu ? "IMU" : axisLabel(s.mode, ch, &joy);
+        // attivo = comandato in questo momento (joystick collegato e calibrato o IMU attiva)
+        const bool active = !s.paused && !s.menuActive &&
+                            (byImu ? s.imuActive : (ax && s.joy[joy].ok && s.joy[joy].calibrated));
+
+        c.fillRoundRect(LIST_X, y0, LIST_W, rowH - 2, 5, active ? dimColor(col, 0.22f) : (uint32_t)0x1A1E2A);
+
+        // colonna sinistra: badge dell'asse (1X..2Y, IMU) e/o numero di canale
+        char chs[8];
+        snprintf(chs, sizeof(chs), "CH%d", ch);
         c.setFont(&fonts::Font0);
         c.setTextDatum(textdatum_t::middle_center);
         if (ax) {
-            c.fillRoundRect(LIST_X + 3, y0 + 2, 20, 12, 3, active ? col : (uint32_t)0x606060);
+            c.fillRoundRect(LIST_X + 2, y0 + 2, 22, 12, 3, active ? col : (uint32_t)0x606060);
             c.setTextColor(TFT_BLACK);
             c.drawString(ax, LIST_X + 13, y0 + 8);
         }
-        char ch[8];
-        snprintf(ch, sizeof(ch), "CH%u", cfg.channel);
-        c.setTextColor(C_DIM);
-        c.drawString(ch, LIST_X + 13, y0 + 21);
+        if (!compact || !ax) {
+            c.setTextColor(C_DIM);
+            c.drawString(chs, LIST_X + 13, compact ? y0 + 8 : y0 + 21);
+        }
 
         // nome
         c.setFont(&fonts::Font2);
         c.setTextDatum(textdatum_t::top_left);
         c.setTextColor(C_TEXT);
-        c.drawString(cfg.name, LIST_X + 27, y0 + 1);
+        c.drawString(Settings::channelName(ch), LIST_X + 27, y0 + 1);
+        if (cfg.autoHome && p180) {  // piccolo segno: ritorno automatico in HOME
+            const int nameW = c.textWidth(Settings::channelName(ch));
+            c.setFont(&fonts::Font0);
+            c.setTextColor(C_WARN);
+            c.drawString("A", LIST_X + 30 + nameW, y0 + 4);
+            c.setFont(&fonts::Font2);
+        }
 
         // valore + barra
-        const int bx = LIST_X + 27, by = y0 + 19, bw = LIST_W - 33, bh = 5;
-        c.fillRect(bx, by, bw, bh, C_BAR_BG);
+        const int      bx = LIST_X + 27, by = compact ? y0 + 16 : y0 + 19, bw = LIST_W - 33;
+        const int      bh = compact ? 3 : 5;
         const uint32_t barCol = active ? col : (uint32_t)0x8890A8;
         char           val[12];
-        c.setFont(&fonts::Font2);
+        c.fillRect(bx, by, bw, bh, C_BAR_BG);
         c.setTextDatum(textdatum_t::top_right);
 
-        if (cfg.kind == ServoKind::Positional180) {
-            const float deg = s.servo[i].value;
+        if (p180) {
+            const float deg = s.servo[ch].value;
             // area consentita dai limiti software
             const int lx0 = bx + (int)(bw * cfg.minDeg / 180.f);
             const int lx1 = bx + (int)(bw * cfg.maxDeg / 180.f);
-            c.drawFastHLine(lx0, by + bh, lx1 - lx0, C_GRID);
+            if (!compact) c.drawFastHLine(lx0, by + bh, lx1 - lx0, C_GRID);
             c.fillRect(bx, by, (int)(bw * deg / 180.f), bh, barCol);
             const int hx = bx + (int)(bw * cfg.homeDeg / 180.f);
             c.drawFastVLine(hx, by - 2, bh + 4, TFT_WHITE);
@@ -373,7 +397,7 @@ void drawServoList(LovyanGFX& c) {
             c.drawString(val, LIST_X + LIST_W - 9, y0 + 1);
             drawDegree(c, LIST_X + LIST_W - 5, y0 + 4, C_TEXT);
         } else {
-            const float sp  = s.servo[i].value;
+            const float sp  = s.servo[ch].value;
             const int   mid = bx + bw / 2;
             const int   len = (int)lroundf(fabsf(sp) * (bw / 2));
             if (sp >= 0) c.fillRect(mid, by, len, bh, barCol);
@@ -406,9 +430,9 @@ void drawServoList(LovyanGFX& c) {
         c.drawString("indirizzo atteso 0x25", LIST_X + LIST_W / 2, y + 48);
         c.drawString("trovati su Port A:", LIST_X + LIST_W / 2, y + 64);
         char buf[64] = "";
-        int  n       = 0;
-        for (int k = 0; k < s.i2cFoundCount && n < (int)sizeof(buf) - 6; ++k) {
-            n += snprintf(buf + n, sizeof(buf) - n, "%s%02X", k ? " " : "", s.i2cFound[k]);
+        int  m       = 0;
+        for (int k = 0; k < s.i2cFoundCount && m < (int)sizeof(buf) - 6; ++k) {
+            m += snprintf(buf + m, sizeof(buf) - m, "%s%02X", k ? " " : "", s.i2cFound[k]);
         }
         c.setTextColor(C_WARN);
         c.drawString(s.i2cFoundCount ? buf : "nessuno", LIST_X + LIST_W / 2, y + 78);
@@ -418,26 +442,22 @@ void drawServoList(LovyanGFX& c) {
 void drawButtons(LovyanGFX& c) {
     const ArmSnapshot& s       = g_snap;
     const bool         flashOn = millis() < g_flashUntil;
-    const char*        labels[3] = {"MODO >", "HOME", s.paused ? "RIPRENDI" : "STOP"};
+    const char*        labels[NUM_BUTTONS] = {"MODO >", "HOME", s.paused ? "RIPRENDI" : "STOP", "MENU"};
 
-    for (int i = 0; i < 3; ++i) {
-        const Button& b  = BUTTONS[i];
-        uint16_t      bg = C_BTN;
-        uint16_t      fg = C_TEXT;
+    for (int i = 0; i < NUM_BUTTONS; ++i) {
+        uint16_t bg = C_BTN;
+        uint16_t fg = C_TEXT;
         if (i == 1 && s.homing) {
             bg = C_WARN;
             fg = TFT_BLACK;
         }
         if (i == 2) bg = s.paused ? C_RESUME : C_STOP;
+        if (i == 3) bg = C_ACCENT;
         if (flashOn && g_flashBtn == i) {
             bg = C_BTN_ON;
             fg = TFT_BLACK;
         }
-        c.fillRoundRect(b.x, b.y, b.w, b.h, 8, bg);
-        c.setFont(&fonts::FreeSansBold9pt7b);
-        c.setTextDatum(textdatum_t::middle_center);
-        c.setTextColor(fg);
-        c.drawString(labels[i], b.x + b.w / 2, b.y + b.h / 2 + 1);
+        drawButton(c, BUTTONS[i], labels[i], bg, fg);
     }
 }
 
@@ -505,6 +525,14 @@ void render() {
     LovyanGFX& c = g_canvasOk ? (LovyanGFX&)g_canvas : (LovyanGFX&)M5.Display;
     if (!g_canvasOk) M5.Display.startWrite();
     c.fillScreen(C_BG);
+    if (Menu::isOpen()) {
+        Menu::draw(c, g_snap);
+        drawToast(c);
+        if (g_stalled) drawStalled(c);
+        if (g_canvasOk) g_canvas.pushSprite(0, 0);
+        else M5.Display.endWrite();
+        return;
+    }
     drawHeader(c);
     for (int k = 0; k < NUM_JOY; ++k) drawJoystick(c, k);
     drawJoyFooter(c);
@@ -522,6 +550,11 @@ void render() {
 // ----------------------------------------------------------------------------
 void handleTouch() {
     const auto t = M5.Touch.getDetail();
+
+    if (Menu::isOpen()) {
+        Menu::handleTouch(t);
+        return;
+    }
 
     // finestra di conferma aperta: risponde solo ai suoi due tasti
     if (g_dialogOpen) {
@@ -542,13 +575,14 @@ void handleTouch() {
     }
 
     if (t.wasPressed()) {
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < NUM_BUTTONS; ++i) {
             if (!inRect(t.x, t.y, BUTTONS[i])) continue;
             g_flashBtn   = i;
             g_flashUntil = millis() + 150;
             if (i == 0) Arm::requestNextMode();
             if (i == 1) Arm::requestHome();
             if (i == 2) Arm::requestTogglePause();
+            if (i == 3) Menu::open();
         }
     }
     // pressione lunga su un cerchio: ricalibra il centro di quel joystick;
@@ -594,6 +628,8 @@ void checkAddrResult() {
 // ============================================================================
 namespace Ui {
 
+void toast(const char* msg, uint32_t ms) { ::toast(msg, ms); }
+
 void showSplash(const char* line1, const char* line2) {
     auto& d = M5.Display;
     d.fillScreen(C_BG);
@@ -629,6 +665,7 @@ void update() {
     if (now - g_lastFrameMs < 33) return;  // ~30 fps max
     g_lastFrameMs = now;
     Arm::getSnapshot(g_snap);
+    Settings::get(g_set);
     if (g_snap.loopCount != g_lastLoopCount) {
         g_lastLoopCount    = g_snap.loopCount;
         g_lastLoopChangeMs = now;
