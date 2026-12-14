@@ -2,12 +2,12 @@
 //  config.h - impostazioni fisse e VALORI DI FABBRICA del braccio robotico
 // =============================================================================
 //  Hardware:
-//    - M5Stack CoreS3 SE
-//    - Unit 8Servos (I2C 0x25) collegato alla Port A tramite Mini HUB
+//    - M5Stack CoreS3 SE oppure M5Stack Core2
+//    - Unit 8Servos (I2C 0x25) oppure Unit 8Servos2 (0x25..0x34), alla Port A tramite Mini HUB
 //    - 2 x Joystick2 Unit collegati alla Port A tramite Mini HUB:
 //        Joystick 1 = I2C 0x63 (indirizzo di fabbrica)
 //        Joystick 2 = I2C 0x64 (va impostato una volta, vedi README)
-//    - IMU Unit MPU6886 (I2C 0x68), opzionale
+//    - IMU Unit MPU6886 (I2C 0x68), opzionale (sulla Core2 si puo' usare l'IMU interna)
 //    - CH0, CH1, CH2, CH5 : Servo Kit 180°  (servo di posizione)
 //    - CH3, CH4           : Servo Kit 360°  (servo a rotazione continua)
 //
@@ -21,13 +21,25 @@
 #include <stdint.h>
 
 // -----------------------------------------------------------------------------
-//  Bus I2C esterno (Port A rossa della CoreS3 / CoreS3 SE: SDA = G2, SCL = G1)
+//  Bus I2C esterno (Port A rossa)
 // -----------------------------------------------------------------------------
+// I pin vengono presi da M5Unified in base alla scheda (CoreS3: G2/G1, Core2: G32/G33);
+// questi valori servono solo se la scheda non e' riconosciuta.
 #define PORTA_SDA_PIN 2
 #define PORTA_SCL_PIN 1
 #define I2C_FREQ_HZ   100000   // 100 kHz: prudente e piu' che sufficiente
 
-#define SERVO8_I2C_ADDR 0x25   // Unit 8Servos (default)
+#define SERVO8_I2C_ADDR 0x25   // Unit 8Servos / 8Servos2 (indirizzo di fabbrica)
+#define SERVO8_ADDR_MIN 0x25   // 8Servos2: selettore rotativo 0..F = 0x25..0x34
+#define SERVO8_ADDR_MAX 0x34
+
+// Unit 8Servos2 Chain: seriale UART sulla Port C (blu). I pin vengono presi da M5Unified
+// in base alla scheda (CoreS3: RX G18 / TX G17, Core2: RX G13 / TX G14); questi valori
+// servono solo se la scheda non e' riconosciuta.
+#define CHAIN_RX_PIN 18
+#define CHAIN_TX_PIN 17
+#define CHAIN_ID_MIN 1   // posizione nella catena: 1 = prima unit collegata alla scheda
+#define CHAIN_ID_MAX 8
 #define JOY1_I2C_ADDR   0x63   // Joystick 1 (indirizzo di fabbrica del Joystick2 Unit)
 #define JOY2_I2C_ADDR   0x64   // Joystick 2 (indirizzo da impostare una volta dal display)
 #define IMU_I2C_ADDR    0x68   // IMU Unit MPU6886
@@ -48,6 +60,7 @@ constexpr int     NUM_CH             = 8;  // canali della Unit 8Servos
 //  Ciclo di controllo (parametri fissi)
 // -----------------------------------------------------------------------------
 #define CONTROL_PERIOD_MS    20     // 50 Hz
+#define VIRTUAL_JOY_TIMEOUT_MS 300  // joystick a video: senza aggiornamenti lo stick torna al centro
 #define PREVIEW_SPEED_DEG_S  45.0f  // velocita' del servo mentre regoli min/max/HOME nel menu
 #define SERVO_STAGGER_MS     200    // all'avvio i servo 180° si attivano uno alla volta (meno picco di corrente)
 #define SERVO_REFRESH_MS     1000   // riscrive comunque gli impulsi ogni N ms
@@ -140,6 +153,11 @@ constexpr int NUM_MODES = sizeof(MODES) / sizeof(MODES[0]);
 #define DEFAULT_IMU_ROLL_CH     2     // inclinazione laterale -> canale (-1 = nessuno)
 #define DEFAULT_IMU_SENS_X10    10    // gradi servo per grado di inclinazione x10 (10 = 1.0)
 #define DEFAULT_IMU_FILTER      5     // 1 = nessun filtro, 10 = molto filtrato (piu' lento)
+#define DEFAULT_IMU_SOURCE      0     // 0 = IMU Unit esterna (0x68), 1 = IMU interna della scheda (Core2)
+
+#define DEFAULT_SERVO_MODEL     0     // 0 = Unit 8Servos (STM32F030), 1 = Unit 8Servos2 (STM32G031),
+                                      // 2 = Unit 8Servos2 Chain su Port C, 3 = Chain su Port A
+                                      //     (la Port A diventa seriale: niente Joystick2/IMU Unit I2C)
 
 // -----------------------------------------------------------------------------
 //  Controlli di coerenza dei valori di fabbrica (errore di compilazione se sbagliati)

@@ -1,5 +1,5 @@
 // =============================================================================
-//  Braccio robotico con M5Stack CoreS3 SE + Unit 8Servos + Joystick2 Unit
+//  Braccio robotico con M5Stack CoreS3 SE / Core2 + Unit 8Servos(2) + Joystick2 Unit
 // -----------------------------------------------------------------------------
 //  Comandi:
 //    Leve dei due joystick ....... muovono i servo assegnati alla modalita' attiva
@@ -27,7 +27,7 @@ void setup() {
     // passano da logPrintf(), che non blocca mai.
     M5.Display.setBrightness(160);
 
-    logPrintf("\n=== Braccio robotico: CoreS3 SE + 8Servos + Joystick2 ===\n");
+    logPrintf("\n=== Braccio robotico (scheda M5 tipo %d) ===\n", (int)M5.getBoard());
 
     Ui::showSplash("Avvio in corso...", "Non toccare il joystick");
     delay(300);

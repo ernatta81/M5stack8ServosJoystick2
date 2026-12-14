@@ -38,7 +38,20 @@ struct ImuSettings {
     uint8_t filter;       // 1..10
     uint8_t invertPitch;
     uint8_t invertRoll;
+    uint8_t source;       // ImuSource: IMU Unit esterna (0x68) o IMU interna della scheda (Core2)
 };
+
+enum class ImuSource : uint8_t { External = 0, Internal = 1 };
+
+// Controller dei servo scelto nel menu (SettingsData::servoModel)
+enum ServoCtrl : uint8_t {
+    CTRL_8SERVOS      = 0,  // Unit 8Servos, I2C sulla Port A
+    CTRL_8SERVOS2     = 1,  // Unit 8Servos2, I2C sulla Port A
+    CTRL_CHAIN_PORT_C = 2,  // Unit 8Servos2 Chain, seriale sulla Port C
+    CTRL_CHAIN_PORT_A = 3,  // Unit 8Servos2 Chain, seriale sulla Port A (che non fa piu' da I2C)
+    CTRL_COUNT
+};
+inline bool ctrlIsChain(uint8_t c) { return c == CTRL_CHAIN_PORT_C || c == CTRL_CHAIN_PORT_A; }
 
 struct SettingsData {
     ServoSettings servo[NUM_CH];
@@ -48,9 +61,10 @@ struct SettingsData {
     uint16_t      homeSpeedDegS; // 10..180
     int8_t        axis[NUM_MODES][NUM_JOY][2];  // canale per asse (-1 = nessuno)
     ImuSettings   imu;
-    uint8_t       reserved;      // allinea la struttura (nessun byte di riempimento nascosto)
+    uint8_t       servoModel;    // ServoCtrl: 8Servos, 8Servos2, 8Servos2 Chain su Port C o su Port A
+    uint8_t       servoAddr;     // indirizzo I2C (8Servos2: 0x25..0x34) o posizione nella catena (Chain: 1..8)
 };
-static_assert(offsetof(SettingsData, reserved) + 1 == sizeof(SettingsData),
+static_assert(offsetof(SettingsData, servoAddr) + 1 == sizeof(SettingsData),
               "SettingsData: byte di riempimento nascosti, controlla l'allineamento dei campi");
 
 namespace Settings {

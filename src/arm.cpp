@@ -43,6 +43,11 @@ std::atomic<bool> g_menuActive{false};
 std::atomic<int>  g_previewCh{-1};
 std::atomic<int>  g_previewDeg{90};
 
+// joystick a video: posizione impacchettata (x+1000) << 16 | (y+1000), in millesimi
+std::atomic<bool>     g_virtualJoy{false};
+std::atomic<uint32_t> g_virtPos[NUM_JOY];
+std::atomic<uint32_t> g_virtStamp[NUM_JOY];
+
 // Stato di lavoro di ogni joystick (posseduto dal task di controllo)
 struct JoyRuntime {
     Joystick2 dev;
@@ -74,6 +79,7 @@ bool    g_imuFiltValid  = false;
 float   g_imuRefPitch = 0, g_imuRefRoll = 0;
 float   g_imuBasePitchPos = 90, g_imuBaseRollPos = 90;
 
+bool     g_portAChain       = false;  // deciso all'avvio: Port A = seriale per la Chain
 uint8_t  g_servoFailStreak = 0;
 uint32_t g_lastRetryMs     = 0;
 uint32_t g_lastRefreshMs   = 0;
@@ -86,6 +92,16 @@ bool     g_scanPrinted     = false;
 //  Utilita'
 // ----------------------------------------------------------------------------
 float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+// Controller scelto nel menu -> modello del driver
+Unit8Servos::Model driverModel(uint8_t ctrl) {
+    switch (ctrl) {
+        case CTRL_8SERVOS2:     return Unit8Servos::MODEL_8SERVOS2;
+        case CTRL_CHAIN_PORT_C:
+        case CTRL_CHAIN_PORT_A: return Unit8Servos::MODEL_8SERVOS2_CHAIN;
+        default:                return Unit8Servos::MODEL_8SERVOS;
+    }
+}
 
 uint32_t scaleColor(uint32_t rgb, uint8_t brightness) {
     const uint32_t r = ((rgb >> 16) & 0xFF) * brightness / 255;
@@ -151,7 +167,8 @@ uint16_t computePulse(int i) {
         const float s = c.invert ? -j.speed : j.speed;
         us            = c.stopUs + s * c.spanUs;
     }
-    return (uint16_t)lroundf(clampf(us, 400.f, 2600.f));
+    // (8Servos2: l'impulso viene arrotondato all'angolo intero che la unit puo' generare)
+    return g_servos.quantize((uint16_t)lroundf(clampf(us, 400.f, 2600.f)));
 }
 
 void scanBus() {
@@ -231,9 +248,17 @@ bool configureChannel(int ch) {
         return g_servos.setChannelMode(ch, Unit8Servos::DIGITAL_INPUT);
     }
     j.pulse = computePulse(ch);
-    if (!g_servos.setChannelMode(ch, Unit8Servos::SERVO_CTL)) return false;
-    delay(10);  // il firmware della unit ha bisogno di qualche ms per cambiare modalita'
-    if (!g_servos.setPulse(ch, j.pulse)) return false;
+    if (g_servos.model() == Unit8Servos::MODEL_8SERVOS) {
+        if (!g_servos.setChannelMode(ch, Unit8Servos::SERVO_CTL)) return false;
+        delay(10);  // il firmware della unit ha bisogno di qualche ms per cambiare modalita'
+        if (!g_servos.setPulse(ch, j.pulse)) return false;
+    } else {
+        // 8Servos2 / Chain: passando in modalita' servo la unit applica l'angolo che ha in memoria
+        // (0 gradi all'accensione). Prima l'angolo giusto, poi la modalita': nessuno scatto a 0.
+        if (!g_servos.setPulse(ch, j.pulse) || !g_servos.flush(true)) return false;
+        if (!g_servos.setChannelMode(ch, Unit8Servos::SERVO_CTL)) return false;
+        delay(10);
+    }
     j.sentPulse = j.pulse;
     return true;
 }
@@ -258,16 +283,47 @@ bool initServos() {
 }
 
 bool anyMissing() {
+    if (g_portAChain) return false;  // la scansione riguarda il bus I2C della Port A, qui non c'e'
     if (!g_state.servoOk) return true;
     if (g_set.imu.enabled && !g_state.imuOk) return true;
+    if (g_virtualJoy.load()) return false;  // joystick a video: le leve fisiche possono mancare
     for (int k = 0; k < NUM_JOY; ++k) {
         if (!g_state.joy[k].ok) return true;
     }
     return false;
 }
 
+// Joystick a video: sostituisce gli assi letti dalla leva fisica k.
+// Zona morta ed expo valgono come per le leve; inversioni e scambio assi no
+// (servono a correggere il montaggio delle leve fisiche).
+void applyVirtualStick(int k, uint32_t now) {
+    JoyStatus&  st = g_state.joy[k];
+    JoyRuntime& jr = g_jr[k];
+    float       x = 0, y = 0;
+    const uint32_t stamp = g_virtStamp[k].load();
+    if (stamp != 0 && now - stamp <= VIRTUAL_JOY_TIMEOUT_MS) {
+        const uint32_t p = g_virtPos[k].load();
+        x                = clampf(((int)(p >> 16) - 1000) / 1000.f, -1.f, 1.f);
+        y                = clampf(((int)(p & 0xFFFF) - 1000) / 1000.f, -1.f, 1.f);
+    }
+    float m = sqrtf(x * x + y * y);
+    if (m > 1.f) {
+        x /= m;
+        y /= m;
+        m = 1.f;
+    }
+    st.x         = x;
+    st.y         = y;
+    st.magnitude = m;
+    st.angleDeg  = atan2f(y, x) * 180.f / PI;
+    if (st.angleDeg < 0) st.angleDeg += 360.f;
+    st.dir = (m < deadzone() || m < 0.02f) ? JoyDir::Center : dirFromAngle(st.angleDeg);
+    jr.sx  = shapeAxis(x);
+    jr.sy  = shapeAxis(y);
+}
+
 void tryConnect() {
-    for (int k = 0; k < NUM_JOY; ++k) {
+    for (int k = 0; k < NUM_JOY && !g_portAChain; ++k) {  // Port A seriale: niente Joystick2 I2C
         JoyStatus&  st = g_state.joy[k];
         JoyRuntime& jr = g_jr[k];
         if (st.ok || !jr.dev.probe()) continue;
@@ -284,19 +340,33 @@ void tryConnect() {
         g_servos.readFirmwareVersion(g_state.servoFw);
         if (initServos()) {
             g_state.servoOk = true;
-            logPrintf("[SERVO] trovato a 0x%02X, firmware %u\n", SERVO8_I2C_ADDR, g_state.servoFw);
+            logPrintf(g_servos.isChain() ? "[SERVO] %s trovata in posizione %u, firmware %u\n"
+                                         : "[SERVO] %s trovata a 0x%02X, firmware %u\n",
+                      Unit8Servos::modelName(g_servos.model()), g_servos.address(), g_state.servoFw);
+            if (g_servos.isChain()) {
+                const bool sw = g_servos.chainSwapped();
+                logPrintf("[CHAIN] seriale: RX=G%d TX=G%d%s\n", sw ? g_servos.chainTxPin() : g_servos.chainRxPin(),
+                          sw ? g_servos.chainRxPin() : g_servos.chainTxPin(), sw ? " (fili invertiti)" : "");
+            }
         }
     }
     for (int k = 0; k < NUM_JOY; ++k) {
         if (g_state.joy[k].ok && !g_state.joy[k].calibrated) calibrateCenter(k);
     }
-    if (g_set.imu.enabled && !g_state.imuOk && g_imu.probe()) {
-        if (g_imu.init()) {
-            g_state.imuOk  = true;
+    if (g_set.imu.enabled && !g_state.imuOk) {
+        bool ok = false;
+        if (g_set.imu.source == (uint8_t)ImuSource::Internal) {
+            ok = M5.Imu.isEnabled();  // IMU della scheda (Core2: MPU6886), gia' avviata da M5.begin()
+            if (ok) logPrintf("[IMU] uso l'IMU interna della scheda\n");
+        } else if (!g_portAChain && g_imu.probe() && g_imu.init()) {  // IMU Unit: serve l'I2C della Port A
+            ok = true;
+            logPrintf("[IMU] MPU6886 trovata a 0x%02X\n", IMU_I2C_ADDR);
+        }
+        if (ok) {
+            g_state.imuOk   = true;
             g_imuFailStreak = 0;
             g_imuFiltValid  = false;
             g_imuRezero     = true;
-            logPrintf("[IMU] MPU6886 trovata a 0x%02X\n", IMU_I2C_ADDR);
         }
     }
 
@@ -312,7 +382,9 @@ void tryConnect() {
 // Il comando cambia TUTTI i joystick a 0x63: va collegato solo quello da cambiare.
 void setJoy2Address() {
     AddrResult r;
-    if (M5.Ex_I2C.scanID(JOY2_I2C_ADDR, I2C_FREQ_HZ)) {
+    if (g_portAChain) {
+        r = AddrResult::NoJoystick;  // la Port A e' la seriale della Chain
+    } else if (M5.Ex_I2C.scanID(JOY2_I2C_ADDR, I2C_FREQ_HZ)) {
         r = AddrResult::AlreadySet;
     } else if (!M5.Ex_I2C.scanID(JOY1_I2C_ADDR, I2C_FREQ_HZ)) {
         r = AddrResult::NoJoystick;
@@ -423,11 +495,31 @@ void applySettings() {
 
     bool kindChanged[NUM_CH];
     for (int i = 0; i < NUM_CH; ++i) kindChanged[i] = nd.servo[i].kind != g_set.servo[i].kind;
-    if (nd.imu.enabled != g_set.imu.enabled) {
+    if (nd.imu.enabled != g_set.imu.enabled || nd.imu.source != g_set.imu.source) {
         g_state.imuOk = false;  // (ri)collegamento al prossimo tentativo
         g_lastRetryMs = 0;
     }
+    const bool controllerChanged = nd.servoModel != g_set.servoModel || nd.servoAddr != g_set.servoAddr;
+    // la Port A cambia uso (I2C <-> seriale Chain): si applica solo con un riavvio
+    const bool portARoleChanged = (nd.servoModel == CTRL_CHAIN_PORT_A) != g_portAChain;
+    g_state.restartNeeded       = portARoleChanged;
     g_set = nd;
+    if (controllerChanged && portARoleChanged) {
+        logPrintf("[CFG] il controller scelto cambia l'uso della Port A: verra' applicato al riavvio\n");
+    } else if (controllerChanged) {
+        // altro modello o indirizzo: la unit va cercata e inizializzata da capo
+        g_servos.setChainPins(g_servos.chainRxPin(), g_servos.chainTxPin());  // (riparte la seriale)
+        g_servos.setTarget(driverModel(g_set.servoModel), g_set.servoAddr);
+        g_state.servoOk = false;
+        g_lastRetryMs   = 0;
+        g_lastScanMs    = 0;
+        for (int i = 0; i < NUM_CH; ++i) {
+            g_joint[i].sentPulse = 0;
+            g_joint[i].pulse     = computePulse(i);
+        }
+        logPrintf("[CFG] controller servo: %s, %s %u\n", Unit8Servos::modelName(g_servos.model()),
+                  g_servos.isChain() ? "posizione" : "indirizzo", g_set.servoAddr);
+    }
 
     for (int i = 0; i < NUM_CH; ++i) {
         JointRuntime&        j = g_joint[i];
@@ -450,7 +542,9 @@ void applySettings() {
 void readImu() {
     if (!g_set.imu.enabled || !g_state.imuOk) return;
     float ax, ay, az;
-    if (!g_imu.readAccel(ax, ay, az) || (ax == 0 && ay == 0 && az == 0)) {
+    const bool readOk = g_set.imu.source == (uint8_t)ImuSource::Internal ? M5.Imu.getAccel(&ax, &ay, &az)
+                                                                         : g_imu.readAccel(ax, ay, az);
+    if (!readOk || (ax == 0 && ay == 0 && az == 0)) {
         g_state.imuErrors++;
         if (++g_imuFailStreak >= 5) {
             g_state.imuOk = false;  // i servo dell'IMU restano fermi finche' non torna
@@ -489,12 +583,16 @@ void controlStep(float dt, uint32_t now) {
 
     applySettings();
     const bool menu = g_menuActive.load();
+    const bool virt = g_virtualJoy.load();
     g_state.menuActive = menu;
+    g_state.virtualJoy = virt;
 
     // --- riconnessione automatica ---
     // (anche per ritentare la calibrazione del centro se non e' ancora riuscita)
     bool needRetry = !g_state.servoOk || (g_set.imu.enabled && !g_state.imuOk);
-    for (int k = 0; k < NUM_JOY; ++k) needRetry |= !g_state.joy[k].ok || !g_state.joy[k].calibrated;
+    if (!virt && !g_portAChain) {  // con i joystick a video (o la Port A seriale) le leve fisiche non servono
+        for (int k = 0; k < NUM_JOY; ++k) needRetry |= !g_state.joy[k].ok || !g_state.joy[k].calibrated;
+    }
     if (needRetry && (g_lastRetryMs == 0 || now - g_lastRetryMs >= 1000)) {
         g_lastRetryMs = now ? now : 1;
         tryConnect();
@@ -510,6 +608,9 @@ void controlStep(float dt, uint32_t now) {
     // (con il menu aperto i pulsanti dei joystick non cambiano modalita' e non fanno HOME)
     uint32_t joyCmds = 0;
     for (int k = 0; k < NUM_JOY; ++k) readJoystick(k, now, joyCmds);
+    if (virt) {
+        for (int k = 0; k < NUM_JOY; ++k) applyVirtualStick(k, now);
+    }
     if (!menu) cmds |= joyCmds;
     readImu();
 
@@ -628,6 +729,7 @@ void controlStep(float dt, uint32_t now) {
                 else fail = true;
             }
         }
+        if (!g_servos.flush()) fail = true;  // Chain: un solo pacchetto con tutti gli angoli
         if (fail) {
             g_state.servoErrors++;
             if (++g_servoFailStreak >= 5) {
@@ -715,15 +817,43 @@ namespace Arm {
 void begin() {
     g_mutex = xSemaphoreCreateMutex();
 
-    // Port A della CoreS3: bus I2C esterno gestito da M5Unified (separato dal bus interno)
-    M5.Ex_I2C.begin(I2C_NUM_0, PORTA_SDA_PIN, PORTA_SCL_PIN);
-
-    for (int k = 0; k < NUM_JOY; ++k) g_jr[k].dev.begin(&M5.Ex_I2C, JOY_ADDR[k], I2C_FREQ_HZ);
-    g_servos.begin(&M5.Ex_I2C, SERVO8_I2C_ADDR, I2C_FREQ_HZ);
-    g_imu.begin(&M5.Ex_I2C, IMU_I2C_ADDR, I2C_FREQ_HZ);
-
     g_setRev = Settings::revision();
     Settings::get(g_set);
+
+    // Port A (rossa). I pin dipendono dalla scheda (CoreS3: G2/G1, Core2: G32/G33).
+    int sda = M5.getPin(m5::pin_name_t::port_a_sda);
+    int scl = M5.getPin(m5::pin_name_t::port_a_scl);
+    if (sda < 0 || scl < 0) {
+        sda = PORTA_SDA_PIN;
+        scl = PORTA_SCL_PIN;
+    }
+    // Uso della Port A, deciso una volta all'avvio:
+    //  - normalmente bus I2C esterno (Joystick2, 8Servos/8Servos2, IMU Unit)
+    //  - con "8Servos2 Chain su Port A" seriale UART della catena (per la Core2, che ha solo la Port A)
+    g_portAChain       = g_set.servoModel == CTRL_CHAIN_PORT_A;
+    g_state.portAChain = g_portAChain;
+    int crx, ctx;
+    if (g_portAChain) {
+        crx = sda;  // filo giallo (se il verso e' sbagliato il driver scambia RX e TX da solo)
+        ctx = scl;  // filo bianco
+        logPrintf("[CHAIN] Port A usata come seriale: RX=G%d TX=G%d (niente I2C sulla Port A)\n", crx, ctx);
+    } else {
+        M5.Ex_I2C.begin(I2C_NUM_0, sda, scl);
+        logPrintf("[I2C] Port A: SDA=G%d SCL=G%d\n", sda, scl);
+        // Port C (UART) per la Unit 8Servos2 Chain (CoreS3: G18/G17, Core2: G13/G14)
+        crx = M5.getPin(m5::pin_name_t::port_c_rxd);
+        ctx = M5.getPin(m5::pin_name_t::port_c_txd);
+        if (crx < 0 || ctx < 0) {
+            crx = CHAIN_RX_PIN;
+            ctx = CHAIN_TX_PIN;
+        }
+        if (ctrlIsChain(g_set.servoModel)) logPrintf("[CHAIN] Port C: RX=G%d TX=G%d\n", crx, ctx);
+    }
+
+    for (int k = 0; k < NUM_JOY; ++k) g_jr[k].dev.begin(&M5.Ex_I2C, JOY_ADDR[k], I2C_FREQ_HZ);
+    g_servos.setChainPins(crx, ctx);
+    g_servos.begin(&M5.Ex_I2C, g_set.servoAddr, I2C_FREQ_HZ, driverModel(g_set.servoModel));
+    g_imu.begin(&M5.Ex_I2C, IMU_I2C_ADDR, I2C_FREQ_HZ);
 
     for (int i = 0; i < NUM_CH; ++i) {
         resetJoint(i);
@@ -756,6 +886,22 @@ void requestRecalibrate(int joy) {
 void requestSetJoy2Address() { g_cmds.fetch_or(CMD_SET_ADDR); }
 void requestImuZero() { g_cmds.fetch_or(CMD_IMU_ZERO); }
 void setMenuActive(bool active) { g_menuActive.store(active); }
+bool portAIsChain() { return g_portAChain; }
+void setVirtualJoy(bool active) {
+    for (int k = 0; k < NUM_JOY; ++k) {  // si parte con gli stick al centro
+        g_virtStamp[k].store(0);
+        g_virtPos[k].store(1000u << 16 | 1000u);
+    }
+    g_virtualJoy.store(active);
+}
+void setVirtualStick(int joy, float x, float y) {
+    if (joy < 0 || joy >= NUM_JOY) return;
+    const uint32_t px = (uint32_t)lroundf(clampf(x, -1.f, 1.f) * 1000.f + 1000.f);
+    const uint32_t py = (uint32_t)lroundf(clampf(y, -1.f, 1.f) * 1000.f + 1000.f);
+    g_virtPos[joy].store(px << 16 | py);
+    const uint32_t now = millis();
+    g_virtStamp[joy].store(now ? now : 1);
+}
 void setPreview(int ch, int deg) {
     g_previewDeg.store(deg);
     g_previewCh.store(ch >= 0 && ch < NUM_CH ? ch : -1);

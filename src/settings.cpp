@@ -16,7 +16,7 @@ constexpr const char* NVS_NAMESPACE = "braccio";
 constexpr const char* NVS_KEY       = "cfg";
 // Cambia MAGIC ogni volta che cambia la struttura di SettingsData (anche solo l'ordine
 // dei campi): i dati salvati con la struttura vecchia verranno ignorati.
-constexpr uint32_t    MAGIC         = 0x42524331;  // "BRC1"
+constexpr uint32_t    MAGIC         = 0x42524332;  // "BRC2" (aggiunti controller servo e sorgente IMU)
 
 // blocco salvato: intestazione + dati + controllo
 struct Stored {
@@ -101,6 +101,9 @@ void factory(SettingsData& d) {
     d.imu.filter      = DEFAULT_IMU_FILTER;
     d.imu.invertPitch = 0;
     d.imu.invertRoll  = 0;
+    d.imu.source      = DEFAULT_IMU_SOURCE;
+    d.servoModel      = DEFAULT_SERVO_MODEL;
+    d.servoAddr       = SERVO8_I2C_ADDR;
 }
 
 void sanitize(SettingsData& d) {
@@ -151,7 +154,14 @@ void sanitize(SettingsData& d) {
     u.filter      = clampv<uint8_t>(u.filter, 1, 10);
     u.invertPitch = u.invertPitch ? 1 : 0;
     u.invertRoll  = u.invertRoll ? 1 : 0;
-    d.reserved    = 0;
+    u.source      = u.source == (uint8_t)ImuSource::Internal ? 1 : 0;
+
+    // controller servo: 8Servos ha l'indirizzo fisso 0x25, 8Servos2 da 0x25 a 0x34,
+    // 8Servos2 Chain usa la posizione nella catena (1..8)
+    if (d.servoModel >= CTRL_COUNT) d.servoModel = CTRL_8SERVOS;
+    if (d.servoModel == CTRL_8SERVOS) d.servoAddr = SERVO8_I2C_ADDR;
+    else if (d.servoModel == CTRL_8SERVOS2) d.servoAddr = clampv<uint8_t>(d.servoAddr, SERVO8_ADDR_MIN, SERVO8_ADDR_MAX);
+    else d.servoAddr = clampv<uint8_t>(d.servoAddr, CHAIN_ID_MIN, CHAIN_ID_MAX);
 }
 
 void begin() {

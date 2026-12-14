@@ -6,9 +6,11 @@
 #include "arm.h"
 #include "config.h"
 #include "menu.h"
+#include "virtual_joy.h"
 #include "serial_log.h"
 #include "settings.h"
 #include "ui_style.h"
+#include "unit_8servos.h"
 
 namespace {
 
@@ -41,6 +43,7 @@ ArmSnapshot  g_snap;
 SettingsData g_set;  // impostazioni attuali (rilette a ogni fotogramma)
 
 uint32_t g_lastFrameMs  = 0;
+uint32_t g_restartAt    = 0;  // riavvio programmato (0 = nessuno)
 int      g_flashBtn     = -1;
 uint32_t g_flashUntil   = 0;
 char     g_toast[48]    = "";
@@ -236,6 +239,20 @@ void drawJoystick(LovyanGFX& c, int k) {
     c.drawString(k == 0 ? "J1" : "J2", cx - JOY_R + 7, 36);
 
     char buf[32];
+    if (!j.ok && s.portAChain) {
+        // la Port A fa da seriale per la 8Servos2 Chain: i Joystick2 I2C non si possono usare
+        c.setFont(&fonts::Font0);
+        c.setTextColor(C_DIM);
+        c.drawString("PORT A", cx, cy - 6);
+        c.drawString("= CHAIN", cx, cy + 6);
+        if (k == 0) {
+            const int ty = JOY_CY + JOY_R + 11;
+            c.setTextColor(C_WARN);
+            c.drawString("usa MENU > JOY", cx + 40, ty + 2);
+            c.drawString("JOYSTICK A VIDEO", cx + 40, ty + 14);
+        }
+        return;
+    }
     if (!j.ok) {
         c.setFont(&fonts::Font2);
         c.setTextColor(C_ERR);
@@ -423,19 +440,38 @@ void drawServoList(LovyanGFX& c) {
         c.setTextDatum(textdatum_t::top_center);
         c.setFont(&fonts::Font2);
         c.setTextColor(C_ERR);
-        c.drawString("8SERVOS", LIST_X + LIST_W / 2, y + 8);
+        const bool chain = ctrlIsChain(g_set.servoModel);
+        c.drawString(g_set.servoModel == CTRL_8SERVOS ? "8SERVOS" : chain ? "8SERVOS2 CHAIN" : "8SERVOS2",
+                     LIST_X + LIST_W / 2, y + 8);
         c.drawString("NON TROVATO", LIST_X + LIST_W / 2, y + 26);
         c.setFont(&fonts::Font0);
         c.setTextColor(C_TEXT);
-        c.drawString("indirizzo atteso 0x25", LIST_X + LIST_W / 2, y + 48);
-        c.drawString("trovati su Port A:", LIST_X + LIST_W / 2, y + 64);
-        char buf[64] = "";
-        int  m       = 0;
-        for (int k = 0; k < s.i2cFoundCount && m < (int)sizeof(buf) - 6; ++k) {
-            m += snprintf(buf + m, sizeof(buf) - m, "%s%02X", k ? " " : "", s.i2cFound[k]);
+        char exp[32];
+        if (chain)
+            snprintf(exp, sizeof(exp), "%s, posizione %u", g_set.servoModel == CTRL_CHAIN_PORT_A ? "Port A" : "Port C",
+                     g_set.servoAddr);
+        else snprintf(exp, sizeof(exp), "indirizzo atteso 0x%02X", g_set.servoAddr);
+        c.drawString(exp, LIST_X + LIST_W / 2, y + 48);
+        if (s.restartNeeded) {
+            c.setTextColor(C_WARN);
+            c.drawString("Port A cambia uso:", LIST_X + LIST_W / 2, y + 64);
+            c.drawString("esci dal menu (riavvio)", LIST_X + LIST_W / 2, y + 78);
+        } else if (chain) {
+            c.drawString("nessuna risposta seriale", LIST_X + LIST_W / 2, y + 64);
+            c.setTextColor(C_WARN);
+            c.drawString("RX/TX provati nei 2 versi", LIST_X + LIST_W / 2, y + 78);
+        } else {
+            c.drawString("trovati su Port A:", LIST_X + LIST_W / 2, y + 64);
+            char buf[64] = "";
+            int  m       = 0;
+            for (int k = 0; k < s.i2cFoundCount && m < (int)sizeof(buf) - 6; ++k) {
+                m += snprintf(buf + m, sizeof(buf) - m, "%s%02X", k ? " " : "", s.i2cFound[k]);
+            }
+            c.setTextColor(C_WARN);
+            c.drawString(s.i2cFoundCount ? buf : "nessuno", LIST_X + LIST_W / 2, y + 78);
         }
-        c.setTextColor(C_WARN);
-        c.drawString(s.i2cFoundCount ? buf : "nessuno", LIST_X + LIST_W / 2, y + 78);
+        c.setTextColor(C_DIM);
+        c.drawString("modello/indirizzo: MENU > SIST.", LIST_X + LIST_W / 2, y + 94);
     }
 }
 
@@ -525,6 +561,14 @@ void render() {
     LovyanGFX& c = g_canvasOk ? (LovyanGFX&)g_canvas : (LovyanGFX&)M5.Display;
     if (!g_canvasOk) M5.Display.startWrite();
     c.fillScreen(C_BG);
+    if (VirtualJoy::isOpen()) {
+        VirtualJoy::draw(c, g_snap, g_set);
+        drawToast(c);
+        if (g_stalled) drawStalled(c);
+        if (g_canvasOk) g_canvas.pushSprite(0, 0);
+        else M5.Display.endWrite();
+        return;
+    }
     if (Menu::isOpen()) {
         Menu::draw(c, g_snap);
         drawToast(c);
@@ -549,6 +593,10 @@ void render() {
 //  Touch
 // ----------------------------------------------------------------------------
 void handleTouch() {
+    if (VirtualJoy::isOpen()) {
+        VirtualJoy::handleTouch();
+        return;
+    }
     const auto t = M5.Touch.getDetail();
 
     if (Menu::isOpen()) {
@@ -591,7 +639,9 @@ void handleTouch() {
         for (int k = 0; k < NUM_JOY; ++k) {
             const int dx = t.x - JOY_CX[k], dy = t.y - JOY_CY;
             if (dx * dx + dy * dy > JOY_R * JOY_R) continue;
-            if (g_snap.joy[k].ok) {
+            if (g_snap.portAChain) {
+                toast("Port A usata dalla Chain");
+            } else if (g_snap.joy[k].ok) {
                 Arm::requestRecalibrate(k);
                 toast(k == 0 ? "Ricalibro il centro J1..." : "Ricalibro il centro J2...");
             } else if (k == 1) {
@@ -630,6 +680,8 @@ namespace Ui {
 
 void toast(const char* msg, uint32_t ms) { ::toast(msg, ms); }
 
+void scheduleRestart(uint32_t ms) { g_restartAt = millis() + ms; if (!g_restartAt) g_restartAt = 1; }
+
 void showSplash(const char* line1, const char* line2) {
     auto& d = M5.Display;
     d.fillScreen(C_BG);
@@ -662,6 +714,11 @@ void begin() {
 void update() {
     handleTouch();
     const uint32_t now = millis();
+    if (g_restartAt && (int32_t)(now - g_restartAt) >= 0) {
+        logPrintf("[SYS] riavvio\n");
+        delay(50);
+        ESP.restart();
+    }
     if (now - g_lastFrameMs < 33) return;  // ~30 fps max
     g_lastFrameMs = now;
     Arm::getSnapshot(g_snap);

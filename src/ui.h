@@ -12,4 +12,5 @@ void showSplash(const char* line1, const char* line2);
 void begin();
 void update();  // da chiamare in loop() dopo M5.update()
 void toast(const char* msg, uint32_t ms = 1500);  // breve messaggio in sovrimpressione
+void scheduleRestart(uint32_t ms);                // riavvia la scheda tra ms millisecondi
 }  // namespace Ui

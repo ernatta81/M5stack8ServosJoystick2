@@ -6,6 +6,8 @@
 #include "config.h"
 #include "settings.h"
 #include "ui.h"
+#include "unit_8servos.h"
+#include "virtual_joy.h"
 #include "ui_style.h"
 
 namespace {
@@ -41,13 +43,13 @@ enum ItemId : uint8_t {
     // servo (canale selezionato)
     S_KIND, S_APPLY, S_SPEED, S_MIN, S_MAX, S_HOME, S_AUTOHOME, S_INVERT, S_SPAN, S_STOP,
     // joystick
-    J_INVX, J_INVY, J_SWAP, J_DEAD = J_INVX + 3 * NUM_JOY, J_EXPO,
+    J_INVX, J_INVY, J_SWAP, J_DEAD = J_INVX + 3 * NUM_JOY, J_EXPO, J_VIRTUAL,
     // assi (modalita' selezionata): A_AXIS + k*2 + a
     A_AXIS, A_LAST = A_AXIS + NUM_JOY * 2 - 1,
     // IMU
-    I_STATUS, I_EN, I_PITCH, I_ROLL, I_SENS, I_FILT, I_INVP, I_INVR,
+    I_STATUS, I_EN, I_SOURCE, I_PITCH, I_ROLL, I_SENS, I_FILT, I_INVP, I_INVR,
     // sistema
-    Y_INFO, Y_HOMING, Y_HOMESPEED, Y_REVERT, Y_FACTORY,
+    Y_INFO, Y_CTRL, Y_ADDR, Y_HOMING, Y_HOMESPEED, Y_REVERT, Y_FACTORY, Y_BOARD,
 };
 
 enum class Kind : uint8_t { Value, Action, Info };
@@ -127,6 +129,7 @@ int buildItems(Item* it) {
                 for (int a = 0; a < 3; ++a) add(J_INVX + k * 3 + a, Kind::Value, labels[k][a]);
             add(J_DEAD, Kind::Value, "Zona morta al centro", true);
             add(J_EXPO, Kind::Value, "Precisione al centro (expo)", true);
+            add(J_VIRTUAL, Kind::Action, "JOYSTICK A VIDEO (touch)");
             break;
         }
         case P_AXES: {
@@ -137,8 +140,9 @@ int buildItems(Item* it) {
             break;
         }
         case P_IMU:
-            add(I_STATUS, Kind::Info, "Stato IMU (0x68)");
+            add(I_STATUS, Kind::Info, "Stato IMU");
             add(I_EN, Kind::Value, "Comando con l'IMU");
+            add(I_SOURCE, Kind::Value, "Quale IMU");
             add(I_PITCH, Kind::Value, "Avanti/indietro muove");
             add(I_ROLL, Kind::Value, "Laterale muove");
             add(I_SENS, Kind::Value, "Sensibilita'", true);
@@ -148,10 +152,16 @@ int buildItems(Item* it) {
             break;
         case P_SYS:
             add(Y_INFO, Kind::Info, "Impostazioni");
+            add(Y_CTRL, Kind::Value, "Controller servo");
+            if (g_edit.servoModel == CTRL_8SERVOS2)
+                add(Y_ADDR, Kind::Value, "Indirizzo I2C 8Servos2", true);
+            else if (ctrlIsChain(g_edit.servoModel))
+                add(Y_ADDR, Kind::Value, "Posizione nella catena", true);
             add(Y_HOMING, Kind::Action, "HOMING (servo 180 in HOME)");
             add(Y_HOMESPEED, Kind::Value, "Velocita' HOMING", true);
             add(Y_REVERT, Kind::Action, "ANNULLA modifiche non salvate");
             add(Y_FACTORY, Kind::Action, "VALORI DI FABBRICA (config.h)");
+            add(Y_BOARD, Kind::Info, "Scheda");
             break;
         default: break;
     }
@@ -201,6 +211,12 @@ void valueText(uint8_t id, char* buf, size_t len) {
                           (int)lroundf(g_snap.imuRoll));
             return;
         case I_EN: snprintf(buf, len, "%s", onOff(g_edit.imu.enabled)); return;
+        case I_SOURCE:
+            if (g_edit.imu.source == (uint8_t)ImuSource::Internal)
+                snprintf(buf, len, "interna della scheda%s", M5.Imu.isEnabled() ? "" : " (NON presente)");
+            else if (Arm::portAIsChain()) snprintf(buf, len, "esterna: Port A occupata");
+            else snprintf(buf, len, "IMU Unit esterna (0x%02X)", IMU_I2C_ADDR);
+            return;
         case I_PITCH: channelText(g_edit.imu.pitchCh, buf, len, true); return;
         case I_ROLL: channelText(g_edit.imu.rollCh, buf, len, true); return;
         case I_SENS: snprintf(buf, len, "x%u.%u", g_edit.imu.sensX10 / 10, g_edit.imu.sensX10 % 10); return;
@@ -213,6 +229,25 @@ void valueText(uint8_t id, char* buf, size_t len) {
                                                                    : "valori di fabbrica");
             return;
         case Y_HOMESPEED: snprintf(buf, len, "%u gradi/s", g_edit.homeSpeedDegS); return;
+        case Y_CTRL:
+            snprintf(buf, len, "%s", g_edit.servoModel == CTRL_8SERVOS2       ? "8Servos2 I2C (Port A)"
+                                     : g_edit.servoModel == CTRL_CHAIN_PORT_C ? "8Servos2 Chain (Port C)"
+                                     : g_edit.servoModel == CTRL_CHAIN_PORT_A ? "8Servos2 Chain (Port A)"
+                                                                              : "8Servos I2C (Port A)");
+            return;
+        case Y_ADDR:
+            if (ctrlIsChain(g_edit.servoModel))
+                snprintf(buf, len, "%u%s", g_edit.servoAddr, g_edit.servoAddr == 1 ? " (prima unit)" : "");
+            else snprintf(buf, len, "0x%02X (selettore su %X)", g_edit.servoAddr, g_edit.servoAddr - SERVO8_ADDR_MIN);
+            return;
+        case Y_BOARD: {
+            const auto b = M5.getBoard();
+            snprintf(buf, len, "%s", b == m5::board_t::board_M5StackCore2     ? "M5Stack Core2"
+                                     : b == m5::board_t::board_M5StackCoreS3SE ? "M5Stack CoreS3 SE"
+                                     : b == m5::board_t::board_M5StackCoreS3   ? "M5Stack CoreS3"
+                                                                                : "altra scheda M5Stack");
+            return;
+        }
         default: break;
     }
     if (id >= J_INVX && id < J_INVX + 3 * NUM_JOY) {
@@ -284,6 +319,20 @@ void adjust(uint8_t id, int d) {
         case J_DEAD: step(g_edit.deadzonePct, d, 0, 30); break;
         case J_EXPO: step(g_edit.expoPct, d * 5, 0, 100); break;
         case I_EN: g_edit.imu.enabled = !g_edit.imu.enabled; break;
+        case I_SOURCE: g_edit.imu.source = g_edit.imu.source ? 0 : 1; break;
+        case Y_CTRL:
+            // 8Servos -> 8Servos2 -> Chain Port C -> Chain Port A (e indietro);
+            // indirizzo di fabbrica del nuovo modello
+            g_edit.servoModel = (uint8_t)((g_edit.servoModel + CTRL_COUNT + (d > 0 ? 1 : -1)) % CTRL_COUNT);
+            g_edit.servoAddr  = ctrlIsChain(g_edit.servoModel) ? CHAIN_ID_MIN : SERVO8_I2C_ADDR;
+            if ((g_edit.servoModel == CTRL_CHAIN_PORT_A) != Arm::portAIsChain())
+                Ui::toast(Arm::portAIsChain() ? "Port A torna I2C: riavvio all'uscita"
+                                              : "Port A diventa seriale: riavvio all'uscita", 2500);
+            break;
+        case Y_ADDR:
+            if (ctrlIsChain(g_edit.servoModel)) step(g_edit.servoAddr, d, CHAIN_ID_MIN, CHAIN_ID_MAX);
+            else step(g_edit.servoAddr, d, SERVO8_ADDR_MIN, SERVO8_ADDR_MAX);
+            break;
         case I_PITCH:
             g_edit.imu.pitchCh = cycleChannel(g_edit.imu.pitchCh, d, true);
             if (g_edit.imu.pitchCh >= 0 && g_edit.imu.rollCh == g_edit.imu.pitchCh) g_edit.imu.rollCh = -1;
@@ -328,9 +377,15 @@ void adjust(uint8_t id, int d) {
     }
 }
 
+void close();
+
 void action(uint8_t id) {
     stopPreview();
     switch (id) {
+        case J_VIRTUAL:
+            close();  // salva le modifiche come ESCI
+            VirtualJoy::open();
+            break;
         case S_APPLY:
             if (g_pendingKind >= 0) {
                 g_edit.servo[g_ch].kind = (uint8_t)g_pendingKind;
@@ -367,8 +422,17 @@ void close() {
     g_open  = false;
     g_rptId = -1;
     Arm::setMenuActive(false);
+    bool saved = true;
     if (Settings::dirty()) {
-        Ui::toast(Settings::save() ? "Impostazioni salvate" : "ERRORE: impostazioni non salvate", 2500);
+        saved = Settings::save();
+        Ui::toast(saved ? "Impostazioni salvate" : "ERRORE: impostazioni non salvate", 2500);
+    }
+    // il controller scelto cambia l'uso della Port A (I2C <-> seriale Chain): riavvio
+    SettingsData cur;
+    Settings::get(cur);
+    if (saved && (cur.servoModel == CTRL_CHAIN_PORT_A) != Arm::portAIsChain()) {
+        Ui::toast("Port A cambia uso: riavvio...", 3000);
+        Ui::scheduleRestart(1500);
     }
 }
 

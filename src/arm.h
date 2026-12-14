@@ -55,6 +55,9 @@ struct ArmSnapshot {
     bool     paused  = false;
     bool     homing  = false;
     bool     menuActive = false;  // menu impostazioni aperto: leve e IMU non comandano
+    bool     virtualJoy = false;  // joystick a video attivi (sostituiscono le leve fisiche)
+    bool     portAChain = false;  // Port A usata come seriale per la 8Servos2 Chain (niente I2C)
+    bool     restartNeeded = false;  // il nuovo controller cambia l'uso della Port A: serve un riavvio
     ServoStatus servo[NUM_CH] = {};  // per canale (i canali non usati restano a 0)
     float    currentA     = 0;
     bool     currentValid = false;
@@ -87,6 +90,16 @@ void requestImuZero();                 // la posizione attuale dell'IMU diventa 
 void setMenuActive(bool active);
 // Anteprima dal menu: il servo 180° sul canale ch va lentamente a deg (ch = -1: spenta).
 void setPreview(int ch, int deg);
+
+// Joystick a video: quando attivi, i due stick sul touchscreen sostituiscono le leve fisiche.
+// x, y = -1..+1 (X+ = destra, Y+ = su). Se la UI non aggiorna la posizione per piu' di
+// VIRTUAL_JOY_TIMEOUT_MS, lo stick viene considerato al centro (sicurezza).
+void setVirtualJoy(bool active);
+void setVirtualStick(int joy, float x, float y);
+
+// true se all'avvio la Port A e' stata impostata come seriale per la 8Servos2 Chain
+// (Joystick2 e IMU Unit I2C non sono utilizzabili). Cambiare questo richiede un riavvio.
+bool portAIsChain();
 
 const char* dirName(JoyDir d);
 }  // namespace Arm

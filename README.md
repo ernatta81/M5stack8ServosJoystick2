@@ -1,20 +1,44 @@
-# Braccio robotico – M5Stack CoreS3 SE + Unit 8Servos + Joystick2
+# Braccio robotico – M5Stack CoreS3 SE / Core2 + Unit 8Servos(2) + Joystick2
 
 Progetto **PlatformIO** per VSCode: due Joystick2 (e opzionalmente una IMU) comandano fino a 8 servo di un braccio robotico
-e il display della CoreS3 SE mostra in tempo reale la direzione dei joystick e lo stato dei servo.
+e il display della CoreS3 SE (o della Core2) mostra in tempo reale la direzione dei joystick e lo stato dei servo.
 
 ## Hardware
 
 | Componente | Collegamento | Indirizzo I2C |
 |---|---|---|
-| M5Stack CoreS3 SE | Port A (rossa): SDA = G2, SCL = G1 | – |
+| M5Stack CoreS3 SE **oppure** Core2 | Port A (rossa). CoreS3: SDA = G2, SCL = G1. Core2: SDA = G32, SCL = G33 (scelti in automatico) | – |
 | Mini HUB | sulla Port A (servono 3 uscite libere) | – |
-| Unit 8Servos | sull'HUB | `0x25` |
+| Unit 8Servos (STM32F030) **oppure** Unit 8Servos2 (STM32G031) | sull'HUB; il modello si sceglie nel menu SIST. | `0x25` (8Servos2: `0x25`…`0x34` col selettore) |
+| **oppure** Unit 8Servos2 **Chain** (STM32G031, U223) | **Port C** (UART, non sull'HUB I2C) **oppure Port A** usata come seriale; ingresso IN della unit | – (posizione nella catena, 1 = prima) |
 | Joystick2 Unit **J1** | sull'HUB | `0x63` (fabbrica) |
 | Joystick2 Unit **J2** | sull'HUB | `0x64` (da impostare una volta, vedi sotto) |
 | Servo Kit 180° ×4 | 8Servos **CH0, CH1, CH2, CH5** | – |
 | Servo Kit 360° ×2 | 8Servos **CH3, CH4** | – |
-| IMU Unit MPU6886 (opzionale) | sull'HUB (anche tramite un secondo HUB) | `0x68` |
+| IMU Unit MPU6886 (opzionale) | sull'HUB (anche tramite un secondo HUB); sulla Core2 si può usare l'IMU interna | `0x68` |
+
+### Differenze tra Unit 8Servos e Unit 8Servos2
+
+- **8Servos**: il programma invia l'impulso in microsecondi (regolazione fine, utile per l'impulso di fermo dei servo 360°).
+- **8Servos2**: accetta solo l'angolo in gradi interi (0…180° = 0,5…2,5 ms), quindi l'impulso viene arrotondato a passi
+  di circa 11 µs. Per i servo 180° non cambia nulla; per i 360° la regolazione dell'impulso di fermo diventa più grossolana.
+  L'indirizzo si sceglie col selettore rotativo (0 = `0x25` … F = `0x34`) e va impostato uguale nel menu.
+- **8Servos2 Chain**: stessa unit della 8Servos2 (stesso firmware per i servo, angolo in gradi interi), ma comunica
+  con una seriale **UART** (protocollo M5Stack Chain, 115200 baud, libreria `M5Chain`) invece che con l'I2C.
+  - Va collegata alla **Port C** (blu): CoreS3 RX = G18 / TX = G17, Core2 RX = G13 / TX = G14, scelti in automatico.
+    La Port A resta all'HUB con i joystick (e l'eventuale IMU).
+  - La **CoreS3 SE non ha un connettore Port C**: G17/G18 sono solo sul bus M5 sul retro, quindi serve una base o un
+    modulo che porti fuori la Port C, oppure un cavo collegato a quei pin. Sulla Core2 la Port C di solito è sulla base
+    M5GO Bottom2.
+  - **Chain sulla Port A** (per la Core2, che sul corpo ha solo la Port A: G32/G33): scegli *8Servos2 Chain (Port A)*
+    nel menu SIST. All'uscita dal menu la scheda si riavvia e da quel momento la Port A fa da **seriale** invece che
+    da I2C. Quindi **Joystick2 e IMU Unit non si possono usare** (sono I2C): comanda il braccio con
+    *MENU → JOY → JOYSTICK A VIDEO* e/o con l'IMU interna della Core2. Collega la Chain direttamente alla Port A
+    (senza HUB). Tornando a un controller I2C la scheda si riavvia di nuovo e la Port A torna I2C.
+  - Il verso di RX e TX non va impostato: se la unit non risponde, il programma prova da solo a scambiarli.
+  - Al posto dell'indirizzo si imposta la **posizione nella catena** (1 = la prima unit collegata alla scheda).
+  - Gli angoli di tutti i canali partono in un solo pacchetto per ciclo, e solo quando cambiano.
+  - Alimentazione dei servo dal jack DC5521 della unit (9–24 V).
 
 ```
  CoreS3 SE ── Port A ── Mini HUB ──┬── Unit 8Servos ──┬─ CH0  servo 180°  "Pinza 1"
@@ -57,13 +81,19 @@ nella memoria del joystick (anche da spento), quindi la procedura si fa una volt
 
 1. Installa l'estensione **PlatformIO IDE** (VSCode la propone in automatico all'apertura della cartella).
 2. *File → Apri cartella…* → seleziona questa cartella.
-3. Collega la CoreS3 SE via USB-C.
-4. Nella barra di stato di PlatformIO: **✓ Build**, poi **→ Upload**, poi **🔌 Serial Monitor** (115200 baud).
+3. Collega la scheda via USB-C.
+4. Scegli la scheda nella barra di stato di PlatformIO (*Switch project environment*):
+   `m5stack-cores3-se` per la CoreS3 / CoreS3 SE, `m5stack-core2` per la Core2.
+5. Nella barra di stato di PlatformIO: **✓ Build**, poi **→ Upload**, poi **🔌 Serial Monitor** (115200 baud).
 
 Da terminale:
 
 ```powershell
-pio run -t upload
+pio run -e m5stack-cores3-se -t upload
+```
+
+```powershell
+pio run -e m5stack-core2 -t upload
 ```
 
 ```powershell
@@ -124,10 +154,10 @@ scorrono le voci che non stanno nella pagina.
 | Pagina | Cosa si regola |
 |---|---|
 | **SERVO** | Con ◀ ▶ scegli il canale (CH0…CH7). **Tipo**: non usato / 180° / 360°; il nuovo tipo vale solo dopo aver premuto **APPLICA**. Servo 180°: velocità massima, limite minimo e massimo, posizione HOME, ritorno automatico in HOME, verso invertito. Servo 360°: velocità massima (±µs), impulso di fermo, verso invertito. |
-| **JOY** | Per J1 e J2: inverti X, inverti Y, scambia X e Y. Zona morta al centro e precisione al centro (expo). |
+| **JOY** | Per J1 e J2: inverti X, inverti Y, scambia X e Y. Zona morta al centro e precisione al centro (expo). **JOYSTICK A VIDEO**: apre la schermata con i joystick simulati (vedi sotto). |
 | **ASSI** | Con ◀ ▶ scegli la modalità; per ogni asse (J1 X/Y, J2 X/Y) il canale che comanda. Un canale può stare su un solo asse per modalità. |
-| **IMU** | Stato e inclinazione letta, abilitazione del comando con l'IMU, canale per l'inclinazione avanti/indietro e per quella laterale (solo servo 180°), sensibilità (gradi servo per grado di inclinazione), filtro anti-tremolio, inversioni. |
-| **SIST.** | **HOMING**, velocità di HOMING, **ANNULLA** le modifiche non salvate, **VALORI DI FABBRICA** (chiede conferma). |
+| **IMU** | Stato e inclinazione letta, abilitazione del comando con l'IMU, **quale IMU** (IMU Unit esterna `0x68` o IMU interna della scheda: presente sulla Core2, non sulla CoreS3 SE), canale per l'inclinazione avanti/indietro e per quella laterale (solo servo 180°), sensibilità (gradi servo per grado di inclinazione), filtro anti-tremolio, inversioni. |
+| **SIST.** | **Controller servo** (8Servos I2C, 8Servos2 I2C, 8Servos2 Chain su Port C o su Port A); per la 8Servos2 il suo **indirizzo I2C**, per la Chain la **posizione nella catena**. Se la scelta cambia l'uso della Port A, la scheda si riavvia all'uscita dal menu; **HOMING**, velocità di HOMING, **ANNULLA** le modifiche non salvate, **VALORI DI FABBRICA** (chiede conferma). |
 
 - Le modifiche valgono subito e vengono **salvate nella memoria interna** della CoreS3 quando premi
   **ESCI** (restano anche da spenta).
@@ -138,6 +168,20 @@ scorrono le voci che non stanno nella pagina.
   assegnato a un asse o all'IMU, l'assegnazione resta memorizzata ma viene ignorata, e nel menu compare
   "(ignorato)"; torna attiva quando riattivi il canale.
 - **Verso invertito** cambia solo il verso dei comandi (leva e IMU): limiti e HOME restano gli stessi.
+
+### Joystick a video (senza Joystick2 collegati)
+
+*MENU → JOY → JOYSTICK A VIDEO* apre una schermata con due stick disegnati sul display, J1 a sinistra e J2 a destra:
+
+- appoggia il dito su un cerchio e trascinalo: lo stick segue il dito anche se esce dal cerchio; quando lo sollevi torna al centro;
+- si possono muovere entrambi gli stick insieme, con due dita;
+- sotto ogni stick è scritto quale servo comandano SX/DX e SU/GIÙ nella modalità attiva;
+- zona morta e precisione al centro (expo) valgono come per le leve vere; le inversioni degli assi no;
+- in basso: **MODO**, **HOME**, **STOP/RIPRENDI** ed **ESCI** (torna alla schermata principale).
+
+Mentre la schermata è aperta le leve fisiche vengono ignorate (i loro pulsanti funzionano ancora). Gli stick si attivano solo
+dopo aver sollevato il dito con cui hai aperto la schermata. Per sicurezza, se il display smette di aggiornare la posizione
+per più di 0,3 s, gli stick vengono considerati al centro. All'accensione la schermata è sempre chiusa.
 
 ## Display
 
@@ -218,7 +262,7 @@ pulsante di ogni joystick, impulso inviato a ogni canale e corrente.
 ## Struttura del progetto
 
 ```
-platformio.ini        configurazione PlatformIO (CoreS3, M5Unified)
+platformio.ini        configurazione PlatformIO (CoreS3 SE e Core2, M5Unified, M5Chain)
 include/config.h      nomi dei canali, valori di fabbrica, indirizzi I2C
 src/main.cpp          setup() / loop()
 src/settings.cpp/.h   impostazioni modificabili, salvataggio nella memoria interna (NVS)
@@ -228,7 +272,8 @@ src/menu.cpp/.h       menu impostazioni
 src/ui_style.h        colori e tasti condivisi
 src/imu_mpu6886.cpp/.h driver I2C IMU Unit MPU6886 (0x68)
 src/joystick2.cpp/.h  driver I2C Joystick2 Unit (0x63 / 0x64, cambio indirizzo)
-src/unit_8servos.cpp/.h driver I2C Unit 8Servos (0x25)
+src/unit_8servos.cpp/.h driver Unit 8Servos / 8Servos2 (I2C 0x25..0x34) / 8Servos2 Chain (UART, Port C)
+src/virtual_joy.cpp/.h  joystick a video sul touchscreen
 ```
 
 I driver delle due unit sono scritti direttamente sui registri I2C documentati nelle librerie
